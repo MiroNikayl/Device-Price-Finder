@@ -1,0 +1,9 @@
+/target/
+/release/
+*.log
+*.pdb
+*.exe
+*.dll
+*.zip
+results.csv
+results.html

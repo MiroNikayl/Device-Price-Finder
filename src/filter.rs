@@ -1,0 +1,677 @@
+use crate::models::{DeliveryCostFilter, DeliveryPreference, FastDeliveryMaxDays, Offer, SearchConfig};
+use std::collections::HashSet;
+
+// Слова-маркеры аксессуаров/запчастей, которые проверяются только по ЗАГОЛОВКУ
+// (в описании настоящих наушников/клавиатур часто пишут «в комплекте кабель, амбушюры, кейс»).
+const TITLE_ACCESSORY_KEYWORDS: &[&str] = &[
+    "шумопогл",
+    "шумоизоляц",
+    "шумка",
+    "пенок",
+    "поролон",
+    "poron",
+    "foam",
+    "кабель",
+    "кабели",
+    "провод ",
+    "провода",
+    "шнур",
+    "кабель-переходник",
+    "переходник",
+    "адаптер",
+    "разветвитель",
+    "удлинитель",
+    "кейкап",
+    "keycap",
+    "чехол",
+    "чехлы",
+    "сумка для",
+    "кейс для",
+    "подставка для",
+    "держатель для",
+    "кронштейн",
+    "наклейк",
+    "глайды",
+    "грипсы",
+    "ножки для",
+    "амбушюр",
+    "насадк",
+    "пенки",
+    "пуллер",
+    "смазка",
+    "стабилизатор",
+    "пружин",
+    "защитное стекло",
+    "защитная пленка",
+    "защитная плёнка",
+    "пленка для",
+    "плёнка для",
+    "для wooting",
+    "для клавиатур",
+    "для мыши",
+    "для наушников",
+    "для монитора",
+    "совместим с",
+    "набор винтов",
+    "коробка от",
+    "коробка для",
+    "пустая коробка",
+    "муляж",
+    "макет",
+    "дисплей для",
+    "экран для",
+    "тачскрин",
+    "шлейф",
+    "задняя крышка",
+    "крышка для",
+    "акб для",
+    "аккумулятор для",
+    "батарея для",
+    "плата от",
+    "плата для",
+    "модуль для",
+    "для iphone",
+    "для айфон",
+    "гидрогелев",
+    "чехол на",
+    "чехол-",
+    "ремкомплект",
+    "запчаст",
+    "воронка",
+    "сменные",
+    "сменная",
+    "губки",
+    "ресивер",
+    "донгл",
+    "аккумулятор для",
+    "батарея для",
+    "зарядное для",
+    "док-станция",
+    "earpad",
+    "eartip",
+    "upgrade cable",
+    "replacement cable",
+    "печатная плата",
+    "клавиатурная плата",
+    "звуковая плата",
+    "плата для",
+    "sound pack",
+    "sound package",
+    "positioning board",
+    "пластина",
+    "для gh60",
+];
+
+// Строгие фразы, которые однозначно означают неполный комплект/аксессуар даже в описании.
+const STRICT_DESC_KEYWORDS: &[&str] = &[
+    "пустая коробка",
+    "коробка от ",
+    "без наушников",
+    "без клавиатуры",
+    "без мыши",
+    "без монитора",
+    "один наушник",
+    "левый наушник",
+    "правый наушник",
+    "только кабель",
+    "только плата",
+    "только корпус",
+    "без свитчей",
+    "без кейкапов",
+    "kit only",
+    "car kit",
+    "barebone",
+    "pcb only",
+    "pcb set",
+    "fr4 pcb",
+    "aluminum pcb",
+    "case only",
+    "на запчасти",
+    "только обмен",
+    "только на обмен",
+    "продажи нет",
+];
+
+/// Отсекает аксессуары, кабели, шумки, кейкапы и чехлы по названию и описанию.
+pub fn is_accessory_or_spare(
+    device_name: &str,
+    category_hint: Option<&str>,
+    offer_title: &str,
+    offer_desc: &str,
+) -> bool {
+    let q_low = device_name
+        .replace(['\u{00a0}', '\u{202f}', '\t', '\r', '\n'], " ")
+        .to_lowercase();
+    let combined = format!("{} {}", offer_title, offer_desc)
+        .replace(['\u{00a0}', '\u{202f}', '\t', '\r', '\n'], " ")
+        .to_lowercase();
+    let title_low = offer_title
+        .trim()
+        .replace(['\u{00a0}', '\u{202f}', '\t', '\r', '\n'], " ")
+        .to_lowercase();
+
+    if title_low.starts_with("для ") && !q_low.starts_with("для ") {
+        return true;
+    }
+
+    // Если в заголовке есть «... для <Модель>» (например «Кабель ... для Moondrop Variations»),
+    // а до «для» нет ни одного токена искомого девайса — это аксессуар для него.
+    if !q_low.contains(" для ") && !q_low.contains(" for ") {
+        for sep in [" для ", " for "] {
+            if let Some((before, after)) = title_low.split_once(sep) {
+                let q_tokens: Vec<&str> = q_low
+                    .split(|c: char| !c.is_alphanumeric())
+                    .filter(|t| t.len() >= 3)
+                    .collect();
+                if !q_tokens.is_empty()
+                    && q_tokens.iter().any(|t| after.contains(t))
+                    && !q_tokens.iter().any(|t| before.contains(t))
+                {
+                    return true;
+                }
+            }
+        }
+    }
+
+    for kw in TITLE_ACCESSORY_KEYWORDS {
+        if title_low.contains(kw) && !q_low.contains(kw) {
+            return true;
+        }
+    }
+
+    for kw in STRICT_DESC_KEYWORDS {
+        if combined.contains(kw) && !q_low.contains(kw) {
+            return true;
+        }
+    }
+
+    if let Some(cat) = category_hint {
+        match cat {
+            "Клавиатуры" => {
+                if !q_low.contains("свитч")
+                    && !q_low.contains("switch")
+                    && (combined.contains("свитчи")
+                        || combined.contains("свитч")
+                        || combined.contains("свичи")
+                        || combined.contains("переключател")
+                        || combined.contains("switches")
+                        || combined.contains("90 шт")
+                        || combined.contains("70 шт")
+                        || combined.contains("100 шт")
+                        || combined.contains("45 шт")
+                        || combined.contains("30 шт")
+                        || combined.contains("10 шт"))
+                {
+                    return true;
+                }
+            }
+            "Мыши" => {
+                if combined.contains("коврик")
+                    || combined.contains("mousepad")
+                    || combined.contains("ресивер для")
+                {
+                    return true;
+                }
+            }
+            "Мониторы" => {
+                if combined.contains("блок питания для") || combined.contains("пульт для") {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    false
+}
+
+/// Проверяет совпадение модели в названии или описании карточки.
+pub fn title_matches_device(device_name: &str, offer_title: &str, offer_desc: &str) -> bool {
+    let combined = format!("{} {}", offer_title, offer_desc).to_lowercase();
+    let compact: String = combined.chars().filter(|c| c.is_alphanumeric()).collect();
+
+    let tokens: Vec<String> = device_name
+        .to_lowercase()
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|t| t.len() >= 2 || (!t.is_empty() && t.chars().all(|c| c.is_ascii_digit())))
+        .map(str::to_string)
+        .collect();
+
+    if tokens.is_empty() {
+        return true;
+    }
+
+    let title_words: Vec<&str> = combined
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .collect();
+
+    let token_matches = |idx_t: usize, t: &str| -> bool {
+        // Если соседние токены запроса склеены в одно слово (например `KZ EDCPRO` вместо `KZ EDC PRO`),
+        // проверяем склейку `tokens[i-1]+t` или `t+tokens[i+1]` на границах слова.
+        let adj_pair_match = (idx_t > 0 && {
+            let pair = format!("{}{}", tokens[idx_t - 1], t);
+            title_words.iter().any(|w| w == &pair) || combined.contains(&pair)
+        }) || (idx_t + 1 < tokens.len() && {
+            let pair = format!("{}{}", t, tokens[idx_t + 1]);
+            title_words.iter().any(|w| w == &pair) || combined.contains(&pair)
+        });
+        if adj_pair_match {
+            return true;
+        }
+        // Одиночные цифры-версии модели (`2`, `3`, `4`...): проверяются ниже в `digit_tokens_ok`
+        // (с учётом римских цифр `ii`/`iii`/`iv` и склейки вроде `zero2`).
+        if t.len() == 1 && t.chars().all(|c| c.is_ascii_digit()) {
+            return true;
+        }
+        // Короткие буквенные токены (tx, he, se, pro и т.п.) не должны матчиться
+        // внутри чужих слов (например `tx` внутри `atx`, `he` внутри `the`).
+        if t.chars().count() <= 3 && !t.chars().any(|c| c.is_ascii_digit()) {
+            return combined.match_indices(t).any(|(idx, _)| {
+                let prev_ok = idx == 0
+                    || !combined[..idx]
+                        .chars()
+                        .next_back()
+                        .map(|c| c.is_alphabetic())
+                        .unwrap_or(false);
+                let after = &combined[idx + t.len()..];
+                let next_ok = after
+                    .chars()
+                    .next()
+                    .map(|c| !c.is_alphabetic())
+                    .unwrap_or(true);
+                prev_ok && next_ok
+            });
+        }
+        if combined.contains(t) || compact.contains(t) {
+            return true;
+        }
+        // Для длинных буквенных слов (>= 5 символов без цифр, например `phillips` -> `philips`)
+        // допускаем 1 опечатку (расстояние Левенштейна <= 1)
+        if t.chars().count() >= 5 && !t.chars().any(|c| c.is_ascii_digit()) {
+            return title_words.iter().any(|w| {
+                !w.chars().any(|c| c.is_ascii_digit()) && edit_distance_le_1(t, w)
+            });
+        }
+        false
+    };
+
+    let matched = tokens
+        .iter()
+        .enumerate()
+        .filter(|(i, t)| token_matches(*i, t.as_str()))
+        .count();
+
+    // Короткие модельные токены с цифрами (60v2, su66, rs6, shp9500, 1000 и т.п.):
+    // не склеиваются спереди, а смешанные буквенно-цифровые коды (shp9500, ace68 и т.п.)
+    // не склеиваются ещё и сзади (чтобы `shp9500` не матчил `shp9500cy`, `ace68` — `ace68gt`).
+    let digit_tokens_ok = tokens
+        .iter()
+        .filter(|t| t.chars().any(|c| c.is_ascii_digit()))
+        .all(|t| {
+            let has_alpha = t.chars().any(|c| c.is_alphabetic());
+            if has_alpha {
+                combined.match_indices(t.as_str()).any(|(idx, _)| {
+                    let prev_ok = idx == 0
+                        || !combined[..idx]
+                            .chars()
+                            .next_back()
+                            .map(|c| c.is_alphanumeric())
+                            .unwrap_or(false);
+                    let after = &combined[idx + t.len()..];
+                    let next_ok = after
+                        .chars()
+                        .next()
+                        .map(|c| !c.is_alphanumeric())
+                        .unwrap_or(true);
+                    prev_ok && next_ok
+                })
+            } else if t.len() == 1 {
+                let roman = match t.as_str() {
+                    "2" => Some("ii"),
+                    "3" => Some("iii"),
+                    "4" => Some("iv"),
+                    _ => None,
+                };
+                let word_hit = title_words.iter().any(|w| w == &t.as_str() || roman == Some(*w));
+                let pair_hit = tokens
+                    .iter()
+                    .position(|x| x == t)
+                    .map(|pos| {
+                        (pos > 0 && title_words.iter().any(|w| *w == format!("{}{}", tokens[pos - 1], t)))
+                            || (pos + 1 < tokens.len()
+                                && title_words.iter().any(|w| *w == format!("{}{}", t, tokens[pos + 1])))
+                    })
+                    .unwrap_or(false);
+                // Исключаем десятичные дроби вроде `2.4 ГГц` или `1.2`
+                let standalone_non_decimal = combined.match_indices(t.as_str()).any(|(idx, _)| {
+                    let prev_ch = combined[..idx].chars().next_back();
+                    let next_ch = combined[idx + t.len()..].chars().next();
+                    let prev_ok = prev_ch.map(|c| !c.is_alphanumeric() && c != '.' && c != ',').unwrap_or(true);
+                    let next_ok = next_ch.map(|c| !c.is_alphanumeric() && c != '.' && c != ',').unwrap_or(true);
+                    prev_ok && next_ok
+                });
+                (word_hit && standalone_non_decimal) || roman.map(|r| title_words.iter().any(|w| *w == r)).unwrap_or(false) || pair_hit
+            } else {
+                combined.match_indices(t.as_str()).any(|(idx, _)| {
+                    idx == 0
+                        || !combined[..idx]
+                            .chars()
+                            .next_back()
+                            .map(|c| c.is_alphanumeric())
+                            .unwrap_or(false)
+                })
+            }
+        });
+
+    // Жёсткое совпадение: должны присутствовать ВСЕ токены искомого названия (бренд + модель + индекс).
+    digit_tokens_ok && matched == tokens.len()
+}
+
+fn edit_distance_le_1(a: &str, b: &str) -> bool {
+    let ac: Vec<char> = a.chars().collect();
+    let bc: Vec<char> = b.chars().collect();
+    let (la, lb) = (ac.len(), bc.len());
+    if la.abs_diff(lb) > 1 {
+        return false;
+    }
+    if la == lb {
+        return ac.iter().zip(bc.iter()).filter(|(x, y)| x != y).count() <= 1;
+    }
+    let (short, long) = if la < lb { (&ac, &bc) } else { (&bc, &ac) };
+    let (mut i, mut j, mut diffs) = (0, 0, 0);
+    while i < short.len() && j < long.len() {
+        if short[i] == long[j] {
+            i += 1;
+            j += 1;
+        } else {
+            diffs += 1;
+            if diffs > 1 {
+                return false;
+            }
+            j += 1;
+        }
+    }
+    true
+}
+
+pub fn parse_sheet_price_rub(sheet_price: Option<&str>) -> Option<u64> {
+    let sp = sheet_price?;
+    let num_str: String = sp
+        .chars()
+        .skip_while(|c| !c.is_ascii_digit())
+        .take_while(|c| c.is_ascii_digit())
+        .collect();
+    let n = num_str.parse::<u64>().ok()?;
+    if n > 0 { Some(n) } else { None }
+}
+
+fn min_reasonable_price(category_hint: Option<&str>, sheet_price: Option<&str>) -> u64 {
+    let mut floor = match category_hint {
+        Some("Клавиатуры") => 1800,
+        Some("Мониторы") => 5000,
+        Some("Мыши") => 800,
+        _ => 0,
+    };
+
+    if let Some(n) = parse_sheet_price_rub(sheet_price) {
+        if n >= 1000 {
+            floor = floor.max(n / 4); // не ниже 25% от табличной цены
+        }
+    }
+
+    floor
+}
+
+/// Фильтрует предложения по названию, описанию, фото, цене, продавцу, отзывам и доставке.
+pub fn filter_and_sort(
+    device_name: &str,
+    category_hint: Option<&str>,
+    sheet_price: Option<&str>,
+    offers: Vec<Offer>,
+    cfg: &SearchConfig,
+) -> Vec<Offer> {
+    let min_price = min_reasonable_price(category_hint, sheet_price);
+    let mut seen = HashSet::new();
+
+    let mut filtered: Vec<Offer> = offers
+        .into_iter()
+        .filter(|o| o.price_rub > 0 && o.price_rub >= min_price)
+        .filter(|o| title_matches_device(device_name, &o.title, &o.description))
+        .filter(|o| !is_accessory_or_spare(device_name, category_hint, &o.title, &o.description))
+        .filter(|o| match o.seller_rating {
+            Some(r) => r >= cfg.min_seller_rating,
+            None => true,
+        })
+        .filter(|o| {
+            if o.marketplace != crate::models::Marketplace::Avito
+                && !cfg.allow_no_reviews
+                && o.reviews_count == 0
+            {
+                return false;
+            }
+            if o.reviews_count > 0 {
+                if let Some(r) = o.product_rating {
+                    if r < cfg.min_product_rating {
+                        return false;
+                    }
+                }
+            }
+            true
+        })
+        .filter(|o| !cfg.hide_ali_combo || !o.is_ali_combo)
+        .filter(|o| match cfg.delivery_cost_filter {
+            DeliveryCostFilter::Any => true,
+            DeliveryCostFilter::FreeOnly => o.delivery_cost_rub.map(|c| c == 0).unwrap_or(true),
+            DeliveryCostFilter::MaxRub(max_c) => o.delivery_cost_rub.map(|c| c <= max_c).unwrap_or(true),
+        })
+        .filter(|o| {
+            let key = format!(
+                "{}|{}|{}",
+                o.marketplace.label(),
+                o.price_rub,
+                o.title.to_lowercase()
+            );
+            seen.insert(key)
+        })
+        .collect();
+
+    // Отсекаем аномально дешёвые лоты (< 20% от медианы при медиане >= 3000 ₽),
+    // если в них всё же просочился аксессуар или запчасть без ключевого слова
+    if filtered.len() >= 3 {
+        let mut p_sorted: Vec<u64> = filtered.iter().map(|o| o.price_rub).collect();
+        p_sorted.sort_unstable();
+        let med = p_sorted[p_sorted.len() / 2];
+        if med >= 3000 {
+            let floor = med / 5;
+            filtered.retain(|o| o.price_rub >= floor);
+        }
+    }
+
+    match cfg.delivery_pref {
+        DeliveryPreference::DoesNotMatter => {
+            filtered.sort_by_key(|o| {
+                (
+                    o.price_rub + o.delivery_cost_rub.unwrap_or(0),
+                    effective_delivery_hours(o).unwrap_or(u32::MAX),
+                )
+            });
+        }
+        DeliveryPreference::Faster => {
+            match cfg.fast_delivery_max {
+                FastDeliveryMaxDays::Any => {}
+                FastDeliveryMaxDays::UpTo3Days => {
+                    filtered.retain(|o| effective_delivery_hours(o).map(|h| h <= 72).unwrap_or(false));
+                }
+                FastDeliveryMaxDays::UpTo7Days => {
+                    filtered.retain(|o| effective_delivery_hours(o).map(|h| h <= 168).unwrap_or(false));
+                }
+            }
+            filtered.sort_by_key(|o| {
+                let day_bucket = effective_delivery_hours(o).map(|h| (h + 23) / 24).unwrap_or(999);
+                (day_bucket, o.price_rub + o.delivery_cost_rub.unwrap_or(0))
+            });
+        }
+    }
+
+    // Оставляем топ-10 самых дешёвых предложений на Ozon после полного парса
+    let mut ozon_cnt = 0usize;
+    filtered.retain(|o| {
+        if o.marketplace == crate::models::Marketplace::Ozon {
+            ozon_cnt += 1;
+            ozon_cnt <= 10
+        } else {
+            true
+        }
+    });
+
+    filtered
+}
+
+/// Вычисляет рыночный ориентир (цена таблицы или медиана выдачи) и применяет фильтр выгодных предложений.
+pub fn annotate_and_filter_deals(
+    mut offers: Vec<Offer>,
+    sheet_price: Option<&str>,
+    cfg: &SearchConfig,
+) -> Vec<Offer> {
+    if offers.is_empty() {
+        return offers;
+    }
+
+    // Пересортировка с учётом уточнённой при проверке стоимости доставки
+    match cfg.delivery_pref {
+        DeliveryPreference::DoesNotMatter => {
+            offers.sort_by_key(|o| {
+                (
+                    o.price_rub + o.delivery_cost_rub.unwrap_or(0),
+                    effective_delivery_hours(o).unwrap_or(u32::MAX),
+                )
+            });
+        }
+        DeliveryPreference::Faster => {
+            offers.sort_by_key(|o| {
+                let day_bucket = effective_delivery_hours(o).map(|h| (h + 23) / 24).unwrap_or(999);
+                (day_bucket, o.price_rub + o.delivery_cost_rub.unwrap_or(0))
+            });
+        }
+    }
+
+    let mut prices: Vec<u64> = offers
+        .iter()
+        .map(|o| o.price_rub + o.delivery_cost_rub.unwrap_or(0))
+        .collect();
+    prices.sort_unstable();
+    // Берём 35-й перцентиль (нижнюю треть выдачи), чтобы дорогие перекупы с быстрой доставкой
+    // не завышали искусственно «рыночную цену»
+    let market_anchor = prices[prices.len() / 3];
+
+    let ref_price = match parse_sheet_price_rub(sheet_price) {
+        Some(sp) if prices.len() >= 3 => Some((sp + market_anchor) / 2),
+        Some(sp) => Some(sp),
+        None if prices.len() >= 3 => Some(market_anchor),
+        None => None,
+    };
+
+    for o in &mut offers {
+        let total = o.price_rub + o.delivery_cost_rub.unwrap_or(0);
+        o.ref_price_rub = ref_price;
+        o.discount_pct = ref_price.and_then(|rp| {
+            if rp > 0 {
+                Some((((rp as i64 - total as i64) * 100) / rp as i64) as i32)
+            } else {
+                None
+            }
+        });
+    }
+
+    if cfg.only_great_deals {
+        let min_pct = cfg.min_deal_discount_pct as i32;
+        offers.retain(|o| o.discount_pct.map(|p| p >= min_pct).unwrap_or(false));
+        offers.sort_by(|a, b| {
+            b.discount_pct
+                .unwrap_or(i32::MIN)
+                .cmp(&a.discount_pct.unwrap_or(i32::MIN))
+                .then_with(|| a.price_rub.cmp(&b.price_rub))
+        });
+    }
+
+    offers
+}
+
+fn civil_from_days_f(z: i64) -> (i32, u32, u32) {
+    let z = z + 719468;
+    let era = if z >= 0 { z } else { z - 146096 } / 146097;
+    let doe = (z - era * 146097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = y + if m <= 2 { 1 } else { 0 };
+    (y as i32, m as u32, d as u32)
+}
+
+fn days_from_civil_f(y: i32, m: u32, d: u32) -> i64 {
+    let y = y as i64 - if m <= 2 { 1 } else { 0 };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = (y - era * 400) as u64;
+    let m = m as u64;
+    let d = d as u64;
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146097 + doe as i64 - 719468
+}
+
+fn effective_delivery_hours(o: &Offer) -> Option<u32> {
+    if let Some(h) = o.delivery_hours {
+        return Some(h);
+    }
+    let low = o.delivery_text.to_lowercase();
+    if low.contains("сегодня") {
+        return Some(12);
+    }
+    if low.contains("послезавтра") {
+        return Some(48);
+    }
+    if low.contains("завтра") {
+        return Some(24);
+    }
+    let now_days = (std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0) as i64
+        + 3 * 3600)
+        / 86400;
+    let (cur_y, cur_m, _) = civil_from_days_f(now_days);
+    let month = [
+        ("янв", 1),
+        ("фев", 2),
+        ("мар", 3),
+        ("апр", 4),
+        ("мая", 5),
+        ("май", 5),
+        ("июн", 6),
+        ("июл", 7),
+        ("авг", 8),
+        ("сен", 9),
+        ("окт", 10),
+        ("ноя", 11),
+        ("дек", 12),
+    ]
+    .iter()
+    .find(|(p, _)| low.contains(*p))
+    .map(|(_, m)| *m);
+    if let Some(m1) = month {
+        let day: Option<u32> = low
+            .split(|c: char| !c.is_ascii_digit())
+            .filter(|s| !s.is_empty())
+            .find_map(|s| s.parse::<u32>().ok().filter(|&d| (1..=31).contains(&d)));
+        if let Some(d1) = day {
+            let y1 = if m1 < cur_m && cur_m >= 11 { cur_y + 1 } else { cur_y };
+            let diff = (days_from_civil_f(y1, m1, d1) - now_days).max(0);
+            return Some((diff as u32).max(1) * 24);
+        }
+    }
+    None
+}

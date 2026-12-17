@@ -19,7 +19,7 @@
 
 ## Запуск (Windows)
 
-Скачайте файлы из раздела **Releases** (`price-finder.exe` и `WebView2Loader.dll` должны лежать в одной папке) и запустите `price-finder.exe`.
+Скачайте `device-price-finder.exe` из раздела **Releases** (или архив `Device-Price-Finder-win64.zip`) и запустите программу. Дополнительно скачивать DLL не нужно — всё необходимое уже вшито в `.exe`.
 
 Для работы встроенного движка требуется стандартный Microsoft Edge WebView2 Runtime (в Windows 10/11 обычно уже установлен).
 
@@ -31,4 +31,4 @@
 cargo build --release
 ```
 
-Собранный бинарник появится в `target/release/gd-price-finder.exe`.
+Собранный бинарник появится в `target/release/device-price-finder.exe`.

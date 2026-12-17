@@ -19,7 +19,7 @@
 
 ## Запуск (Windows)
 
-Скачайте файлы из раздела **Releases** (`gd-price-finder.exe` и `WebView2Loader.dll` должны лежать в одной папке) и запустите `gd-price-finder.exe`.
+Скачайте файлы из раздела **Releases** (`gd-price-finder.exe` и `WebView2Loader.dll` должны лежать в одной папке) и запустите `price-finder.exe`.
 
 Для работы встроенного движка требуется стандартный Microsoft Edge WebView2 Runtime (в Windows 10/11 обычно уже установлен).
 

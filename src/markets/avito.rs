@@ -6,17 +6,17 @@ use serde_json::Value;
 
 pub async fn search(client: &Client, query: &str, cfg: &SearchConfig) -> Result<Vec<Offer>> {
     if !browser::is_browser_ready(client).await {
-        bail!("нужен браузер — нажмите «🌐 Открыть браузер для проверок»");
+        bail!("нужен браузер — проверьте, установлен ли Chromium-браузер, и повторите поиск");
     }
 
+    let is_my_city = cfg.avito_scope == AvitoScope::MyCity;
     let region_slug = match cfg.avito_scope {
         AvitoScope::MyCity => cfg.location.avito_slug.as_str(),
         AvitoScope::AllRussia => "rossiya",
     };
 
-    // s=1 — сортировка по цене (дешевле), с опциональной категорией и фильтром состояния
     let cat_slug = cfg.avito_category.slug();
-    let url = if cat_slug.is_empty() {
+    let mut url = if cat_slug.is_empty() {
         format!("https://www.avito.ru/{region_slug}?q={}&s=1", urlencoding::encode(query))
     } else {
         format!(
@@ -24,6 +24,9 @@ pub async fn search(client: &Client, query: &str, cfg: &SearchConfig) -> Result<
             urlencoding::encode(query)
         )
     };
+    if is_my_city {
+        url.push_str("&localPriority=1");
+    }
 
     let want_labels: &[&str] = match cfg.avito_condition {
         AvitoCondition::Any => &[],
@@ -42,12 +45,12 @@ pub async fn search(client: &Client, query: &str, cfg: &SearchConfig) -> Result<
             await new Promise(r => setTimeout(r, 250));
         }}
         const t = document.title + ' ' + (document.body?.innerText || '').slice(0, 600);
-        if (/доступ ограничен|проблема с ip|firewall|captcha|я не робот|подтвердите, что вы не робот/i.test(t) || location.href.includes('captcha')) {{
+        if (/доступ ограничен|проблем[аы]?\s+с\s+ip|firewall|captcha|я не робот|подтвердите, что вы не робот/i.test(t) || location.href.includes('captcha')) {{
             return {{ captcha: true }};
         }}
         const wants = {wants_json};
         let filterApplied = false;
-        if (wants.length > 0 && !window.__avitoCondApplied) {{
+        if (wants.length > 0 && window.__avitoCondApplied !== wants[0]) {{
             const findCondBtn = () => Array.from(document.querySelectorAll('button, a, label, span[role="button"]'))
                 .find(el => wants.some(w => (el.innerText || '').trim() === w));
             let hit = findCondBtn();
@@ -69,12 +72,25 @@ pub async fn search(client: &Client, query: &str, cfg: &SearchConfig) -> Result<
                 await new Promise(r => setTimeout(r, 1300));
                 filterApplied = true;
             }}
-        }} else if (wants.length > 0 && window.__avitoCondApplied) {{
+        }} else if (wants.length > 0 && window.__avitoCondApplied === wants[0]) {{
             filterApplied = true;
         }}
-        const cards = Array.from(document.querySelectorAll('[data-marker="item"]'));
+        const serpRoot = document.querySelector('[data-marker="catalog-serp"]') || document;
+        let cards = Array.from(serpRoot.querySelectorAll('[data-marker="item"]'));
+        if ({is_my_city}) {{
+            const stopEl = Array.from(serpRoot.querySelectorAll('h2, h3, [data-marker*="header"], [data-marker*="other-regions"], [class*="items-header"], [class*="subTitle"]'))
+                .find(el => {{
+                    if (el.closest('[data-marker="item"], [data-marker*="filter"], form')) return false;
+                    const txt = (el.textContent || '').replace(/\s+/g, ' ').trim();
+                    return txt.length > 6 && txt.length < 140 && /в других городах|из других регионов|товары с доставкой из других/i.test(txt);
+                }});
+            if (stopEl) {{
+                cards = cards.filter(c => (c.compareDocumentPosition(stopEl) & Node.DOCUMENT_POSITION_FOLLOWING) !== 0);
+            }}
+        }}
         if (cards.length === 0) {{
-            const noRes = /ничего не найдено|по вашему запросу ничего/i.test(txt);
+            const bodyTxt = document.body?.innerText || '';
+            const noRes = /ничего не найдено|по вашему запросу ничего/i.test(bodyTxt);
             return {{ items: [], noResults: noRes, debugTitle: document.title, debugCards: 0 }};
         }}
         for (const frac of [0.25, 0.5, 0.75, 1.0]) {{
@@ -126,7 +142,8 @@ pub async fn search(client: &Client, query: &str, cfg: &SearchConfig) -> Result<
             const priceText = priceMeta || (c.querySelector('[data-marker="item-price"]')?.innerText || '').trim();
             const imageUrl = pickImg(c);
             const desc = (c.querySelector('[data-marker="item-specific-params"], [class*="item-description"]')?.innerText || '').replace(/\n+/g, ' · ').trim();
-            const loc = (c.querySelector('[data-marker="item-location"], [data-marker="item-address"]')?.innerText || '').replace(/\n+/g, ' ').trim();
+            const geoEl = c.querySelector('[data-marker="item-location"], [data-marker="item-address"], [class*="geo-root"], [class*="geo-address"], [class*="geo-georeferences"]');
+            const loc = (geoEl?.innerText || '').replace(/\n+/g, ' ').trim();
             const hasDelivery = !!c.querySelector('[data-marker*="delivery"], [class*="delivery"]') || /авито доставка/i.test(c.innerText || '');
             const sellerScore = (c.querySelector('[data-marker="seller-rating/score"]')?.innerText || '').trim();
             const sellerRevs = (c.querySelector('[data-marker="seller-rating/summary"]')?.innerText || '').trim();
@@ -135,9 +152,10 @@ pub async fn search(client: &Client, query: &str, cfg: &SearchConfig) -> Result<
                 items.push({{ href, title, desc, imageUrl, priceText, loc, hasDelivery, sellerScore, sellerRevs, sellerName }});
             }}
         }}
-        return {{ items, filterApplied, debugTitle: document.title, debugCards: cards.length, debugLinks: document.querySelectorAll('a[href*="_"]').length }};
+        return {{ items, filterApplied, finalPath: location.pathname || '', debugTitle: document.title, debugCards: cards.length, debugLinks: document.querySelectorAll('a[href*="_"]').length }};
     }})()"#,
-        wants_json = serde_json::to_string(want_labels)?
+        wants_json = serde_json::to_string(want_labels)?,
+        is_my_city = if is_my_city { "true" } else { "false" }
     );
 
     let dom_val = browser::navigate_and_eval(client, "avito.ru", &url, &js_dom).await?;
@@ -149,20 +167,58 @@ pub async fn search(client: &Client, query: &str, cfg: &SearchConfig) -> Result<
         .get("filterApplied")
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
-    let mut parsed = parse_avito_dom(&dom_val);
+    let final_slug = dom_val
+        .get("finalPath")
+        .and_then(|v| v.as_str())
+        .and_then(|p| p.trim_start_matches('/').split('/').next())
+        .filter(|s| !s.is_empty() && *s != "rossiya" && *s != "all" && *s != "items");
+    let expected_slug = if is_my_city {
+        final_slug.or_else(|| {
+            let s = cfg.location.avito_slug.as_str();
+            (!s.is_empty() && s != "rossiya").then_some(s)
+        })
+    } else {
+        None
+    };
+    let mut parsed = parse_avito_dom(&dom_val, expected_slug);
     if cfg.avito_condition != AvitoCondition::Any {
         parsed.retain(|o| card_matches_condition(o, cfg.avito_condition, filter_applied));
     }
     if parsed.is_empty() {
-        let dt = dom_val.get("debugTitle").and_then(|v| v.as_str()).unwrap_or("");
-        let dc = dom_val.get("debugCards").and_then(|v| v.as_u64()).unwrap_or(0);
-        let dl = dom_val.get("debugLinks").and_then(|v| v.as_u64()).unwrap_or(0);
-        bail!("Avito 0 карточек (title='{dt}', cards={dc}, links={dl})");
+        if is_my_city {
+            bail!("в выбранном городе объявлений не найдено");
+        }
+        bail!("объявлений не найдено");
     }
     Ok(parsed)
 }
 
-fn parse_avito_dom(val: &Value) -> Vec<Offer> {
+fn extract_avito_url_city_slug(href: &str) -> Option<&str> {
+    let stripped = href
+        .strip_prefix("https://")
+        .or_else(|| href.strip_prefix("http://"))
+        .or_else(|| href.strip_prefix("//"));
+    let path = if let Some(after_scheme) = stripped {
+        let (_, rest) = after_scheme.split_once('/')?;
+        rest
+    } else {
+        href.trim_start_matches('/')
+    };
+    let mut parts = path.split('/');
+    let first = parts.next()?;
+    let second = parts.next()?;
+    if first.is_empty()
+        || second.is_empty()
+        || first.contains('.')
+        || first == "items"
+        || first == "brands"
+    {
+        return None;
+    }
+    Some(first)
+}
+
+fn parse_avito_dom(val: &Value, expected_city_slug: Option<&str>) -> Vec<Offer> {
     let mut out = Vec::new();
     let Some(items) = val.get("items").and_then(|v| v.as_array()) else {
         return out;
@@ -178,17 +234,34 @@ fn parse_avito_dom(val: &Value) -> Vec<Offer> {
             continue;
         }
 
+        if let Some(exp_slug) = expected_city_slug {
+            if let Some(url_slug) = extract_avito_url_city_slug(href) {
+                let prefix = format!("{exp_slug}_");
+                if url_slug != exp_slug && !url_slug.starts_with(&prefix) {
+                    continue;
+                }
+            }
+        }
+
         let url = if href.starts_with("http") {
             href.to_string()
+        } else if href.starts_with("//") {
+            format!("https:{href}")
         } else {
             format!("https://www.avito.ru{href}")
         };
 
         let loc = it.get("loc").and_then(|v| v.as_str()).unwrap_or("").trim();
         let has_delivery = it.get("hasDelivery").and_then(|v| v.as_bool()).unwrap_or(false);
-        let delivery_text = match (loc.is_empty(), has_delivery) {
-            (false, true) => format!("{loc} · Авито Доставка"),
-            (false, false) => loc.to_string(),
+        let fallback_loc = extract_avito_url_city_slug(href).map(|s| s.replace(['_', '-'], " "));
+        let effective_loc = if !loc.is_empty() {
+            loc.to_string()
+        } else {
+            fallback_loc.unwrap_or_default()
+        };
+        let delivery_text = match (effective_loc.is_empty(), has_delivery) {
+            (false, true) => format!("{effective_loc} · Авито Доставка"),
+            (false, false) => effective_loc,
             (true, true) => "Авито Доставка".to_string(),
             (true, false) => "см. на Avito".to_string(),
         };
@@ -198,7 +271,7 @@ fn parse_avito_dom(val: &Value) -> Vec<Offer> {
             .and_then(|v| v.as_str())
             .and_then(|s| s.replace(',', ".").parse::<f32>().ok())
             .filter(|&r| r > 0.0 && r <= 5.0);
-        let reviews_count = parse_digits(it.get("sellerRevs").and_then(|v| v.as_str()).unwrap_or("")) as u32;
+        let reviews_count = parse_digits(it.get("sellerRevs").and_then(|v| v.as_str()).unwrap_or(""));
         let seller_name = it
             .get("sellerName")
             .and_then(|v| v.as_str())
@@ -216,8 +289,8 @@ fn parse_avito_dom(val: &Value) -> Vec<Offer> {
             delivery_hours: None,
             delivery_cost_rub: None,
             delivery_text,
-            product_rating: seller_rating,
-            reviews_count,
+            product_rating: None,
+            reviews_count: reviews_count.min(u32::MAX as u64) as u32,
             seller_name,
             seller_rating,
             ref_price_rub: None,
@@ -230,31 +303,58 @@ fn parse_avito_dom(val: &Value) -> Vec<Offer> {
     out
 }
 
+fn detect_param_condition(desc: &str) -> Option<AvitoCondition> {
+    for part in desc.split([',', '·', ';', '\n']) {
+        let p = part.trim().to_lowercase();
+        match p.as_str() {
+            "требуется ремонт" | "требует ремонта" | "на запчасти" => {
+                return Some(AvitoCondition::NeedsRepair);
+            }
+            "удовлетворительное" => return Some(AvitoCondition::Satisfactory),
+            "хорошее" => return Some(AvitoCondition::Good),
+            "отличное" => return Some(AvitoCondition::Excellent),
+            "как новое" => return Some(AvitoCondition::LikeNew),
+            "новое" | "новое с биркой" => return Some(AvitoCondition::NewOnly),
+            "б/у" | "с пробегом" => return Some(AvitoCondition::UsedOnly),
+            _ => {}
+        }
+    }
+    None
+}
+
 fn detect_explicit_condition(txt: &str) -> Option<AvitoCondition> {
-    if txt.contains("требует ремонта")
+    let has_broken = (txt.contains("разбит") && !txt.contains("не разбит"))
+        || txt.contains("битый")
+        || txt.contains("требует ремонта")
+        || txt.contains("требуется ремонт")
         || txt.contains("на запчасти")
         || txt.contains("под восстановление")
         || txt.contains("не работает")
         || txt.contains("не включается")
-        || txt.contains("разбит")
-        || txt.contains("битый")
         || txt.contains("донор")
         || txt.contains("заблокирован")
-        || txt.contains("icloud")
-    {
+        || txt.contains("icloud");
+    if has_broken {
         Some(AvitoCondition::NeedsRepair)
-    } else if txt.contains("удовлетворительное") {
+    } else if txt.contains("состояние: удовлетворительное") || txt.contains("удовлетворительное состояние") {
         Some(AvitoCondition::Satisfactory)
-    } else if txt.contains("хорошее") {
+    } else if txt.contains("состояние: хорошее") || txt.contains("хорошее состояние") {
         Some(AvitoCondition::Good)
-    } else if txt.contains("отличное") {
+    } else if txt.contains("состояние: отличное") || txt.contains("отличное состояние") {
         Some(AvitoCondition::Excellent)
-    } else if txt.contains("как новое") {
+    } else if txt.contains("как новое") || txt.contains("как новый") || txt.contains("как новые") {
         Some(AvitoCondition::LikeNew)
-    } else if txt.contains("новое") || txt.contains("запечатан") {
+    } else if txt.contains("состояние: новое") || txt.contains("запечатан") || txt.contains("абсолютно нов") {
         Some(AvitoCondition::NewOnly)
-    } else if txt.contains("б/у") || txt.contains(" бу ") || txt.contains("с пробегом") {
+    } else if (txt.contains("б/у") && !txt.contains("не б/у"))
+        || (txt.contains(" бу ") && !txt.contains("не бу "))
+        || txt.contains("(бу)")
+        || txt.contains("бу,")
+        || txt.contains("с пробегом")
+    {
         Some(AvitoCondition::UsedOnly)
+    } else if has_standalone_new_word(txt) {
+        Some(AvitoCondition::NewOnly)
     } else {
         None
     }
@@ -267,7 +367,7 @@ fn card_matches_condition(o: &Offer, cond: AvitoCondition, filter_applied: bool)
     let txt = format!("{} {}", o.title, o.description)
         .replace(['\u{00a0}', '\u{202f}', '\t', '\r', '\n'], " ")
         .to_lowercase();
-    if let Some(detected) = detect_explicit_condition(&txt) {
+    if let Some(detected) = detect_param_condition(&o.description).or_else(|| detect_explicit_condition(&txt)) {
         return match cond {
             AvitoCondition::Any => true,
             AvitoCondition::UsedOnly => {
@@ -277,6 +377,46 @@ fn card_matches_condition(o: &Offer, cond: AvitoCondition, filter_applied: bool)
         };
     }
     filter_applied
+}
+
+fn has_standalone_new_word(txt: &str) -> bool {
+    let words: Vec<&str> = txt
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .collect();
+    for (i, &w) in words.iter().enumerate() {
+        if matches!(w, "новое" | "новые" | "новый" | "новая") {
+            let prev = i.checked_sub(1).and_then(|p| words.get(p)).copied().unwrap_or("");
+            let next = words.get(i + 1).copied().unwrap_or("");
+            if !matches!(prev, "не" | "как" | "почти" | "словно")
+                && !matches!(
+                    next,
+                    "год"
+                        | "года"
+                        | "году"
+                        | "поколение"
+                        | "версия"
+                        | "модель"
+                        | "аккумулятор"
+                        | "акб"
+                        | "батарея"
+                        | "экран"
+                        | "дисплей"
+                        | "чехол"
+                        | "кабель"
+                        | "стекло"
+                        | "ремешок"
+                        | "зарядка"
+                        | "блок"
+                        | "корпус"
+                        | "модуль"
+                )
+            {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 fn parse_digits(s: &str) -> u64 {

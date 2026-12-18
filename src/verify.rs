@@ -1,13 +1,16 @@
 use crate::browser;
-use crate::filter::is_accessory_or_spare;
-use crate::models::{AvitoCondition, Marketplace, Offer, SearchConfig};
+use crate::filter::{effective_delivery_hours, is_accessory_or_spare};
+use crate::models::{
+    AvitoCondition, DeliveryCostFilter, DeliveryPreference, FastDeliveryMaxDays, Marketplace,
+    Offer, SearchConfig,
+};
 use reqwest::Client;
-use serde_json::Value;
 
 enum VerifyOutcome {
     Valid(Offer),
     Reject,
     Unchecked,
+    CaptchaBlocked,
 }
 
 /// Открывает реальные страницы товаров для топ-N самых дешёвых предложений,
@@ -26,10 +29,20 @@ pub async fn verify_top_offers(
 
     let mut verified = Vec::with_capacity(offers.len());
     let mut checked = 0usize;
-    let mut idx = 0usize;
+    let idx = 0usize;
+    let mut blocked_markets: Vec<Marketplace> = Vec::new();
+    let mut last_mp: Option<Marketplace> = None;
 
     while idx < offers.len() && checked < top_n {
         let offer = offers.remove(idx);
+        if blocked_markets.contains(&offer.marketplace) {
+            verified.push(offer);
+            continue;
+        }
+        if last_mp == Some(offer.marketplace) {
+            tokio::time::sleep(std::time::Duration::from_millis(900)).await;
+        }
+        last_mp = Some(offer.marketplace);
         checked += 1;
         match verify_one(client, device_name, category_hint, offer.clone(), cfg.avito_condition).await {
             VerifyOutcome::Valid(updated) => {
@@ -41,21 +54,49 @@ pub async fn verify_top_offers(
                     || cfg.allow_no_reviews
                     || updated.reviews_count > 0;
                 let combo_ok = !cfg.hide_ali_combo || !updated.is_ali_combo;
-                if seller_ok && reviews_ok && combo_ok && updated.price_rub > 0 {
+                let deliv_cost_ok = match cfg.delivery_cost_filter {
+                    DeliveryCostFilter::Any => true,
+                    DeliveryCostFilter::FreeOnly => updated.delivery_cost_rub.unwrap_or(0) == 0,
+                    DeliveryCostFilter::MaxRub(max_c) => updated.delivery_cost_rub.unwrap_or(0) <= max_c,
+                };
+                let deliv_speed_ok = if cfg.delivery_pref == DeliveryPreference::Faster {
+                    match cfg.fast_delivery_max {
+                        FastDeliveryMaxDays::Any => true,
+                        FastDeliveryMaxDays::UpTo3Days => {
+                            effective_delivery_hours(&updated).map(|h| h <= 72).unwrap_or(false)
+                        }
+                        FastDeliveryMaxDays::UpTo7Days => {
+                            effective_delivery_hours(&updated).map(|h| h <= 168).unwrap_or(false)
+                        }
+                    }
+                } else {
+                    true
+                };
+                if seller_ok
+                    && reviews_ok
+                    && combo_ok
+                    && deliv_cost_ok
+                    && deliv_speed_ok
+                    && updated.price_rub > 0
+                {
                     verified.push(updated);
                 }
             }
-            VerifyOutcome::Reject => {
-                // Зарезервирован / нет в наличии / аксессуар / плата — удаляем полностью!
-            }
+            VerifyOutcome::Reject => {}
             VerifyOutcome::Unchecked => {
+                verified.push(offer);
+            }
+            VerifyOutcome::CaptchaBlocked => {
+                if !blocked_markets.contains(&offer.marketplace) {
+                    blocked_markets.push(offer.marketplace);
+                }
                 verified.push(offer);
             }
         }
     }
 
     verified.extend(offers);
-    verified.sort_by_key(|o| o.price_rub + o.delivery_cost_rub.unwrap_or(0));
+    verified.sort_by_key(|o| o.price_rub.saturating_add(o.delivery_cost_rub.unwrap_or(0)));
     verified
 }
 
@@ -71,6 +112,10 @@ async fn verify_one(
             "aliexpress.ru",
             r#"(() => {
                 const body = document.body?.innerText || '';
+                const head = document.title + ' ' + body.slice(0, 500);
+                if (/captcha|проверка безопасности|security check|are you a robot|вы не робот|подтвердите, что вы не робот|punish|baxia/i.test(head) || location.href.includes('punish')) {
+                    return { captcha: true };
+                }
                 if (/товар закончился|нет в наличии|страница не найдена/i.test(body.slice(0, 2000))) {
                     return { outOfStock: true };
                 }
@@ -105,7 +150,7 @@ async fn verify_one(
                 const mDeliv = body.match(/(\d+(?:[–-]\d+)?\s*(?:янв|фев|мар|апр|мая|июн|июл|авг|сен|окт|ноя|дек)[а-я]*)\s+(?:в\s+пункт\s+выдачи|почтой|курьером)[^\n\d]*(бесплатно|\d[\d\s\u00a0]*₽)/i);
                 const delivDate = mDeliv ? mDeliv[1].replace(/\s+/g, ' ').trim() : '';
                 const delivCost = mDeliv
-                    ? (/бесплатно/i.test(mDeliv[2]) ? 0 : (parseInt(mDeliv[2].replace(/\D/g, ''), 10) || null))
+                    ? (/бесплатно/i.test(mDeliv[2]) ? 0 : (() => { const n = parseInt(mDeliv[2].replace(/\D/g, ''), 10); return Number.isNaN(n) ? null : n; })())
                     : null;
                 return {
                     items: cands.length ? [{ price: cands[0].n, sellerPct }] : [],
@@ -122,6 +167,10 @@ async fn verify_one(
             "ozon.ru",
             r#"(() => {
                 const body = document.body?.innerText || '';
+                const head = document.title + ' ' + body.slice(0, 500);
+                if (/antibot|доступ ограничен|подтвердите, что вы не бот|cloudflare/i.test(head)) {
+                    return { captcha: true };
+                }
                 if (/товар закончился|нет в наличии/i.test(body.slice(0, 2000))) {
                     return { outOfStock: true };
                 }
@@ -152,6 +201,10 @@ async fn verify_one(
             "wildberries.ru",
             r#"(() => {
                 const body = document.body?.innerText || '';
+                const head = document.title + ' ' + body.slice(0, 400);
+                if (/captcha|доступ ограничен|подтвердите, что вы не робот/i.test(head)) {
+                    return { captcha: true };
+                }
                 if (/нет в наличии|товар раскуплен/i.test(body.slice(0, 2000))) {
                     return { outOfStock: true };
                 }
@@ -169,6 +222,10 @@ async fn verify_one(
             "market.yandex.ru",
             r#"(() => {
                 const body = document.body?.innerText || '';
+                const head = document.title + ' ' + body.slice(0, 500);
+                if (/smartcaptcha|вы не робот|подтвердите, что запросы/i.test(head) || location.href.includes('showcaptcha')) {
+                    return { captcha: true };
+                }
                 if (/нет в продаже|товар закончился/i.test(body.slice(0, 2000))) {
                     return { outOfStock: true };
                 }
@@ -185,6 +242,10 @@ async fn verify_one(
             "avito.ru",
             r#"(() => {
                 const body = document.body?.innerText || '';
+                const head = (document.title + ' ' + body.slice(0, 700)).toLowerCase();
+                if (/доступ ограничен|проблема с ip|проблем с ip|firewall|captcha|я не робот|подтвердите, что вы не робот/i.test(head) || location.href.includes('captcha')) {
+                    return { captcha: true };
+                }
                 if (/товар зарезервирован|зарезервировано|объявление закрыто|снято с публикации|объявление не найдено|только\s+(?:на\s+)?обмен/i.test(body.slice(0, 7000)) || document.querySelector('[data-marker*="reserved"]')) {
                     return { outOfStock: true };
                 }
@@ -213,6 +274,10 @@ async fn verify_one(
         return VerifyOutcome::Unchecked;
     };
 
+    if val.get("captcha").and_then(|v| v.as_bool()) == Some(true) {
+        return VerifyOutcome::CaptchaBlocked;
+    }
+
     if val.get("outOfStock").and_then(|v| v.as_bool()) == Some(true) {
         return VerifyOutcome::Reject;
     }
@@ -229,8 +294,7 @@ async fn verify_one(
         }
     }
 
-    // Проверка состояния на Avito (Новое / Как новое / Отличное / Хорошее / Удовлетворительное / Б/у / Требует ремонта)
-    if offer.marketplace == Marketplace::Avito && avito_cond != AvitoCondition::Any {
+    if offer.marketplace == Marketplace::Avito {
         let s_low = snippet
             .replace(['\u{00a0}', '\u{202f}', '\t', '\r', '\n'], " ")
             .to_lowercase();
@@ -238,7 +302,10 @@ async fn verify_one(
             s_low.contains(&format!("состояние: {kw}"))
                 || s_low.contains(&format!("состояние {kw}"))
         };
-        let detected = if has_cond("требует ремонта") || has_cond("на запчасти") {
+        let detected = if has_cond("требует ремонта")
+            || has_cond("требуется ремонт")
+            || has_cond("на запчасти")
+        {
             Some(AvitoCondition::NeedsRepair)
         } else if has_cond("удовлетворительное") {
             Some(AvitoCondition::Satisfactory)
@@ -256,13 +323,17 @@ async fn verify_one(
             None
         };
         if let Some(real) = detected {
-            let ok = match avito_cond {
-                AvitoCondition::Any => true,
-                AvitoCondition::UsedOnly => real != AvitoCondition::NewOnly,
-                other => real == other,
-            };
-            if !ok {
-                return VerifyOutcome::Reject;
+            if avito_cond != AvitoCondition::Any {
+                let ok = match avito_cond {
+                    AvitoCondition::Any => true,
+                    AvitoCondition::UsedOnly => {
+                        real != AvitoCondition::NewOnly && real != AvitoCondition::NeedsRepair
+                    }
+                    other => real == other,
+                };
+                if !ok {
+                    return VerifyOutcome::Reject;
+                }
             }
         }
     }
@@ -279,7 +350,11 @@ async fn verify_one(
         if real_price > 0 {
             offer.price_rub = real_price;
             if !offer.delivery_text.contains("проверено") {
-                offer.delivery_text = format!("{} · ✔ проверено", offer.delivery_text);
+                if offer.delivery_text.trim().is_empty() {
+                    offer.delivery_text = "✔ проверено".to_string();
+                } else {
+                    offer.delivery_text = format!("{} · ✔ проверено", offer.delivery_text);
+                }
             }
         }
     }
@@ -297,11 +372,17 @@ async fn verify_one(
     }
     if let Some(dd) = val.get("delivDate").and_then(|v| v.as_str()) {
         if !dd.is_empty() {
-            offer.delivery_text = if offer.delivery_text.contains("проверено") {
+            let new_text = if offer.delivery_text.contains("проверено") {
                 format!("{dd} · ✔ проверено")
             } else {
                 dd.to_string()
             };
+            let prev_hours = offer.delivery_hours;
+            offer.delivery_text = new_text;
+            offer.delivery_hours = None;
+            if effective_delivery_hours(&offer).is_none() {
+                offer.delivery_hours = prev_hours;
+            }
         }
     }
 

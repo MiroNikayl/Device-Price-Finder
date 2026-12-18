@@ -6,13 +6,17 @@ use serde_json::Value;
 
 pub async fn search(client: &Client, query: &str, _cfg: &SearchConfig) -> Result<Vec<Offer>> {
     if browser::is_browser_ready(client).await {
-        let search_url = format!(
+        let search_url_price = format!(
             "https://aliexpress.ru/wholesale?SearchText={}&SortType=price_asc",
+            urlencoding::encode(query)
+        );
+        let search_url_pop = format!(
+            "https://aliexpress.ru/wholesale?SearchText={}",
             urlencoding::encode(query)
         );
         let js_dom = r#"(async () => {
             const t = document.title + ' ' + (document.body?.innerText || '').slice(0, 500);
-            if (/captcha|проверка|robot|security/i.test(t)) {
+            if (/captcha|проверка безопасности|security check|are you a robot|вы не робот|подтвердите, что вы не робот|punish|baxia/i.test(t) || location.href.includes('punish')) {
                 return { captcha: true };
             }
             for (let i = 0; i < 6 && document.querySelectorAll('a[href*="/item/"]').length === 0; i++) {
@@ -102,11 +106,35 @@ pub async fn search(client: &Client, query: &str, _cfg: &SearchConfig) -> Result
             return { items };
         })()"#;
 
-        let dom_val = browser::navigate_and_eval(client, "aliexpress.ru", &search_url, js_dom).await?;
-        if dom_val.get("captcha").and_then(|v| v.as_bool()) == Some(true) {
-            bail!("нужно пройти капчу в окне браузера на AliExpress");
+        let mut merged = Vec::new();
+        let mut seen_urls = std::collections::HashSet::new();
+        let mut last_err: Option<anyhow::Error> = None;
+        for search_url in [search_url_price, search_url_pop] {
+            let dom_val = match browser::navigate_and_eval(client, "aliexpress.ru", &search_url, js_dom).await {
+                Ok(v) => v,
+                Err(e) => {
+                    last_err = Some(e);
+                    continue;
+                }
+            };
+            if dom_val.get("captcha").and_then(|v| v.as_bool()) == Some(true) {
+                if merged.is_empty() {
+                    bail!("нужно пройти капчу в окне браузера на AliExpress");
+                }
+                break;
+            }
+            for o in parse_ali_dom(&dom_val) {
+                if seen_urls.insert(o.url.clone()) {
+                    merged.push(o);
+                }
+            }
         }
-        return Ok(parse_ali_dom(&dom_val));
+        if merged.is_empty() {
+            if let Some(e) = last_err {
+                return Err(e);
+            }
+        }
+        return Ok(merged);
     }
 
     let url = format!(
@@ -128,7 +156,7 @@ pub async fn search(client: &Client, query: &str, _cfg: &SearchConfig) -> Result
     let resp = req.send().await.context("AliExpress: сетевая ошибка")?;
     let status = resp.status();
     if status.as_u16() == 403 || status.as_u16() == 429 {
-        bail!("антибот ({status}) — нажмите «🌐 Открыть браузер для проверок»");
+        bail!("антибот ({status}) — проверьте, установлен ли Chromium-браузер, и повторите поиск");
     }
     if !status.is_success() {
         bail!("HTTP {status}");
@@ -136,7 +164,7 @@ pub async fn search(client: &Client, query: &str, _cfg: &SearchConfig) -> Result
 
     let text = resp.text().await.context("AliExpress: ошибка чтения")?;
     if text.trim_start().starts_with('<') {
-        bail!("нужна проверка — нажмите «🌐 Открыть браузер для проверок»");
+        bail!("нужна проверка — проверьте, установлен ли Chromium-браузер, и повторите поиск");
     }
     let json: Value = serde_json::from_str(&text).context("AliExpress: неверный JSON")?;
     Ok(parse_ali_json(&json))
@@ -157,6 +185,8 @@ fn parse_ali_dom(val: &Value) -> Vec<Offer> {
         }
         let url = if href.starts_with("http") {
             href.to_string()
+        } else if href.starts_with("//") {
+            format!("https:{href}")
         } else {
             format!("https://aliexpress.ru{href}")
         };
@@ -202,21 +232,41 @@ fn parse_delivery_cost(s: &str) -> Option<u64> {
     if low.contains("бесплатн") {
         return Some(0);
     }
-    if let Some(idx) = low.find("от ") {
-        let num = parse_digits(&low[idx..]);
-        if num > 0 {
-            return Some(num);
+    let before_rub = low
+        .split('₽')
+        .next()
+        .filter(|part| part.len() < low.len())
+        .or_else(|| low.split("руб").next().filter(|part| part.len() < low.len()))?;
+    let mut digits_rev = String::new();
+    let mut started = false;
+    for ch in before_rub.chars().rev() {
+        if ch.is_ascii_digit() {
+            started = true;
+            digits_rev.push(ch);
+        } else if started && (ch == ' ' || ch == '\u{00a0}' || ch == '\u{202f}') {
+            continue;
+        } else if started {
+            break;
         }
     }
-    None
+    let digits: String = digits_rev.chars().rev().collect();
+    let num = digits.parse::<u64>().ok()?;
+    if num > 0 { Some(num) } else { None }
 }
 
 fn parse_delivery_days(s: &str) -> Option<u32> {
     let low = s.to_lowercase();
+    if !low.contains("дн") && !low.contains("ден") && !low.contains("day") {
+        return None;
+    }
     if let Some((_, rest)) = low.split_once("до ") {
-        let d: String = rest.chars().skip_while(|c| !c.is_ascii_digit()).take_while(|c| c.is_ascii_digit()).collect();
+        let d: String = rest
+            .chars()
+            .skip_while(|c| !c.is_ascii_digit())
+            .take_while(|c| c.is_ascii_digit())
+            .collect();
         if let Ok(days) = d.parse::<u32>() {
-            return Some(days * 24);
+            return Some(days.saturating_mul(24));
         }
     }
     None

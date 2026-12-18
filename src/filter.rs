@@ -1,4 +1,6 @@
-use crate::models::{DeliveryCostFilter, DeliveryPreference, FastDeliveryMaxDays, Offer, SearchConfig};
+use crate::models::{
+    DeliveryCostFilter, DeliveryPreference, FastDeliveryMaxDays, Offer, SearchConfig,
+};
 use std::collections::HashSet;
 
 // Слова-маркеры аксессуаров/запчастей, которые проверяются только по ЗАГОЛОВКУ
@@ -83,8 +85,6 @@ const TITLE_ACCESSORY_KEYWORDS: &[&str] = &[
     "губки",
     "ресивер",
     "донгл",
-    "аккумулятор для",
-    "батарея для",
     "зарядное для",
     "док-станция",
     "earpad",
@@ -94,7 +94,6 @@ const TITLE_ACCESSORY_KEYWORDS: &[&str] = &[
     "печатная плата",
     "клавиатурная плата",
     "звуковая плата",
-    "плата для",
     "sound pack",
     "sound package",
     "positioning board",
@@ -161,7 +160,7 @@ pub fn is_accessory_or_spare(
             if let Some((before, after)) = title_low.split_once(sep) {
                 let q_tokens: Vec<&str> = q_low
                     .split(|c: char| !c.is_alphanumeric())
-                    .filter(|t| t.len() >= 3)
+                    .filter(|t| t.chars().count() >= 3)
                     .collect();
                 if !q_tokens.is_empty()
                     && q_tokens.iter().any(|t| after.contains(t))
@@ -233,7 +232,7 @@ pub fn title_matches_device(device_name: &str, offer_title: &str, offer_desc: &s
     let tokens: Vec<String> = device_name
         .to_lowercase()
         .split(|c: char| !c.is_alphanumeric())
-        .filter(|t| t.len() >= 2 || (!t.is_empty() && t.chars().all(|c| c.is_ascii_digit())))
+        .filter(|t| t.chars().count() >= 2 || (!t.is_empty() && t.chars().all(|c| c.is_ascii_digit())))
         .map(str::to_string)
         .collect();
 
@@ -336,13 +335,21 @@ pub fn title_matches_device(device_name: &str, offer_title: &str, offer_desc: &s
                 let word_hit = title_words.iter().any(|w| w == &t.as_str() || roman == Some(*w));
                 let pair_hit = tokens
                     .iter()
-                    .position(|x| x == t)
-                    .map(|pos| {
-                        (pos > 0 && title_words.iter().any(|w| *w == format!("{}{}", tokens[pos - 1], t)))
-                            || (pos + 1 < tokens.len()
-                                && title_words.iter().any(|w| *w == format!("{}{}", t, tokens[pos + 1])))
-                    })
-                    .unwrap_or(false);
+                    .enumerate()
+                    .filter(|(_, x)| *x == t)
+                    .any(|(pos, _)| {
+                        let prev_pair = (pos > 0).then(|| format!("{}{}", tokens[pos - 1], t));
+                        let next_pair =
+                            (pos + 1 < tokens.len()).then(|| format!("{}{}", t, tokens[pos + 1]));
+                        prev_pair
+                            .as_deref()
+                            .map(|p| title_words.iter().any(|w| *w == p))
+                            .unwrap_or(false)
+                            || next_pair
+                                .as_deref()
+                                .map(|p| title_words.iter().any(|w| *w == p))
+                                .unwrap_or(false)
+                    });
                 // Исключаем десятичные дроби вроде `2.4 ГГц` или `1.2`
                 let standalone_non_decimal = combined.match_indices(t.as_str()).any(|(idx, _)| {
                     let prev_ch = combined[..idx].chars().next_back();
@@ -369,27 +376,30 @@ pub fn title_matches_device(device_name: &str, offer_title: &str, offer_desc: &s
 }
 
 fn edit_distance_le_1(a: &str, b: &str) -> bool {
-    let ac: Vec<char> = a.chars().collect();
-    let bc: Vec<char> = b.chars().collect();
-    let (la, lb) = (ac.len(), bc.len());
+    let la = a.chars().count();
+    let lb = b.chars().count();
     if la.abs_diff(lb) > 1 {
         return false;
     }
     if la == lb {
-        return ac.iter().zip(bc.iter()).filter(|(x, y)| x != y).count() <= 1;
+        return a.chars().zip(b.chars()).filter(|(x, y)| x != y).count() <= 1;
     }
-    let (short, long) = if la < lb { (&ac, &bc) } else { (&bc, &ac) };
-    let (mut i, mut j, mut diffs) = (0, 0, 0);
-    while i < short.len() && j < long.len() {
-        if short[i] == long[j] {
-            i += 1;
-            j += 1;
+    let (short_s, long_s) = if la < lb { (a, b) } else { (b, a) };
+    let mut si = short_s.chars();
+    let mut li = long_s.chars();
+    let mut sc = si.next();
+    let mut lc = li.next();
+    let mut diffs = 0usize;
+    while let (Some(a_ch), Some(b_ch)) = (sc, lc) {
+        if a_ch == b_ch {
+            sc = si.next();
+            lc = li.next();
         } else {
             diffs += 1;
             if diffs > 1 {
                 return false;
             }
-            j += 1;
+            lc = li.next();
         }
     }
     true
@@ -397,12 +407,19 @@ fn edit_distance_le_1(a: &str, b: &str) -> bool {
 
 pub fn parse_sheet_price_rub(sheet_price: Option<&str>) -> Option<u64> {
     let sp = sheet_price?;
-    let num_str: String = sp
-        .chars()
-        .skip_while(|c| !c.is_ascii_digit())
-        .take_while(|c| c.is_ascii_digit())
-        .collect();
-    let n = num_str.parse::<u64>().ok()?;
+    let mut digits = String::new();
+    let mut started = false;
+    for ch in sp.chars() {
+        if ch.is_ascii_digit() {
+            started = true;
+            digits.push(ch);
+        } else if started && (ch == ' ' || ch == '\u{00a0}' || ch == '\u{202f}') {
+            continue;
+        } else if started {
+            break;
+        }
+    }
+    let n = digits.parse::<u64>().ok()?;
     if n > 0 { Some(n) } else { None }
 }
 
@@ -492,7 +509,7 @@ pub fn filter_and_sort(
         DeliveryPreference::DoesNotMatter => {
             filtered.sort_by_key(|o| {
                 (
-                    o.price_rub + o.delivery_cost_rub.unwrap_or(0),
+                    o.price_rub.saturating_add(o.delivery_cost_rub.unwrap_or(0)),
                     effective_delivery_hours(o).unwrap_or(u32::MAX),
                 )
             });
@@ -501,29 +518,25 @@ pub fn filter_and_sort(
             match cfg.fast_delivery_max {
                 FastDeliveryMaxDays::Any => {}
                 FastDeliveryMaxDays::UpTo3Days => {
-                    filtered.retain(|o| effective_delivery_hours(o).map(|h| h <= 72).unwrap_or(false));
+                    filtered.retain(|o| {
+                        effective_delivery_hours(o).map(|h| h <= 72).unwrap_or(false)
+                    });
                 }
                 FastDeliveryMaxDays::UpTo7Days => {
-                    filtered.retain(|o| effective_delivery_hours(o).map(|h| h <= 168).unwrap_or(false));
+                    filtered.retain(|o| {
+                        effective_delivery_hours(o).map(|h| h <= 168).unwrap_or(false)
+                    });
                 }
             }
             filtered.sort_by_key(|o| {
-                let day_bucket = effective_delivery_hours(o).map(|h| (h + 23) / 24).unwrap_or(999);
-                (day_bucket, o.price_rub + o.delivery_cost_rub.unwrap_or(0))
+                let day_bucket = effective_delivery_hours(o).map(|h| h.div_ceil(24)).unwrap_or(999);
+                (
+                    day_bucket,
+                    o.price_rub.saturating_add(o.delivery_cost_rub.unwrap_or(0)),
+                )
             });
         }
     }
-
-    // Оставляем топ-10 самых дешёвых предложений на Ozon после полного парса
-    let mut ozon_cnt = 0usize;
-    filtered.retain(|o| {
-        if o.marketplace == crate::models::Marketplace::Ozon {
-            ozon_cnt += 1;
-            ozon_cnt <= 10
-        } else {
-            true
-        }
-    });
 
     filtered
 }
@@ -543,22 +556,25 @@ pub fn annotate_and_filter_deals(
         DeliveryPreference::DoesNotMatter => {
             offers.sort_by_key(|o| {
                 (
-                    o.price_rub + o.delivery_cost_rub.unwrap_or(0),
+                    o.price_rub.saturating_add(o.delivery_cost_rub.unwrap_or(0)),
                     effective_delivery_hours(o).unwrap_or(u32::MAX),
                 )
             });
         }
         DeliveryPreference::Faster => {
             offers.sort_by_key(|o| {
-                let day_bucket = effective_delivery_hours(o).map(|h| (h + 23) / 24).unwrap_or(999);
-                (day_bucket, o.price_rub + o.delivery_cost_rub.unwrap_or(0))
+                let day_bucket = effective_delivery_hours(o).map(|h| h.div_ceil(24)).unwrap_or(999);
+                (
+                    day_bucket,
+                    o.price_rub.saturating_add(o.delivery_cost_rub.unwrap_or(0)),
+                )
             });
         }
     }
 
     let mut prices: Vec<u64> = offers
         .iter()
-        .map(|o| o.price_rub + o.delivery_cost_rub.unwrap_or(0))
+        .map(|o| o.price_rub.saturating_add(o.delivery_cost_rub.unwrap_or(0)))
         .collect();
     prices.sort_unstable();
     // Берём 35-й перцентиль (нижнюю треть выдачи), чтобы дорогие перекупы с быстрой доставкой
@@ -566,18 +582,19 @@ pub fn annotate_and_filter_deals(
     let market_anchor = prices[prices.len() / 3];
 
     let ref_price = match parse_sheet_price_rub(sheet_price) {
-        Some(sp) if prices.len() >= 3 => Some((sp + market_anchor) / 2),
+        Some(sp) if prices.len() >= 3 => Some((sp.saturating_add(market_anchor)) / 2),
         Some(sp) => Some(sp),
         None if prices.len() >= 3 => Some(market_anchor),
         None => None,
     };
 
     for o in &mut offers {
-        let total = o.price_rub + o.delivery_cost_rub.unwrap_or(0);
+        let total = o.price_rub.saturating_add(o.delivery_cost_rub.unwrap_or(0));
         o.ref_price_rub = ref_price;
         o.discount_pct = ref_price.and_then(|rp| {
             if rp > 0 {
-                Some((((rp as i64 - total as i64) * 100) / rp as i64) as i32)
+                let diff = (rp as i128).saturating_sub(total as i128);
+                Some(((diff.saturating_mul(100)) / (rp as i128)).clamp(i32::MIN as i128, i32::MAX as i128) as i32)
             } else {
                 None
             }
@@ -623,11 +640,140 @@ fn days_from_civil_f(y: i32, m: u32, d: u32) -> i64 {
     era * 146097 + doe as i64 - 719468
 }
 
-fn effective_delivery_hours(o: &Offer) -> Option<u32> {
-    if let Some(h) = o.delivery_hours {
+fn find_ru_month_in_token(tok: &str) -> Option<u32> {
+    let clean = tok.trim_matches(|c: char| !c.is_alphabetic());
+    if clean.is_empty() {
+        return None;
+    }
+    if matches!(clean, "май" | "мая" | "мае" | "маю" | "маем") {
+        return Some(5);
+    }
+    for (prefix, m) in [
+        ("янв", 1),
+        ("фев", 2),
+        ("мар", 3),
+        ("апр", 4),
+        ("июн", 6),
+        ("июл", 7),
+        ("авг", 8),
+        ("сен", 9),
+        ("окт", 10),
+        ("ноя", 11),
+        ("дек", 12),
+    ] {
+        if clean.starts_with(prefix) && !clean.starts_with("маркет") {
+            return Some(m);
+        }
+    }
+    None
+}
+
+fn resolve_year_for_date(cur_y: i32, now_days: i64, m: u32, d: u32) -> i32 {
+    if days_from_civil_f(cur_y, m, d) < now_days - 7 {
+        cur_y + 1
+    } else {
+        cur_y
+    }
+}
+
+fn parse_do_n_days(low: &str) -> Option<u32> {
+    let tokens: Vec<&str> = low
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|s| !s.is_empty())
+        .collect();
+    for i in 0..tokens.len() {
+        if tokens[i] == "до" {
+            if let (Some(num_s), Some(unit)) = (tokens.get(i + 1), tokens.get(i + 2)) {
+                if unit.starts_with("дн") || unit.starts_with("ден") || unit.starts_with("day") {
+                    if let Ok(days) = num_s.parse::<u32>() {
+                        if days > 0 {
+                            return Some(days);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Парсит дату или диапазон дат из строки доставки.
+/// Для диапазона (например, «с 23 по 28 декабря» или «23–28 дек») возвращает середину с округлением вверх.
+fn parse_calendar_delivery_hours(low: &str, now_days: i64) -> Option<u32> {
+    let (cur_y, _, _) = civil_from_days_f(now_days);
+    let spaced = low
+        .replace('–', " - ")
+        .replace('—', " - ")
+        .replace('-', " - ")
+        .replace([',', '(', ')', '·'], " ");
+    let tokens: Vec<&str> = spaced.split_whitespace().collect();
+
+    let is_day = |s: &str| -> Option<u32> {
+        let trimmed = s.trim_end_matches('.');
+        if !trimmed.chars().all(|c| c.is_ascii_digit()) || trimmed.is_empty() {
+            return None;
+        }
+        trimmed.parse::<u32>().ok().filter(|&d| (1..=31).contains(&d))
+    };
+
+    for i in 0..tokens.len() {
+        if let Some(d1) = is_day(tokens[i]) {
+            let m1_opt = tokens.get(i + 1).and_then(|t| find_ru_month_in_token(t));
+            let sep_idx = if m1_opt.is_some() { i + 2 } else { i + 1 };
+            let is_sep = tokens
+                .get(sep_idx)
+                .map(|&t| t == "-" || t == "по")
+                .unwrap_or(false);
+            if is_sep {
+                if let Some(d2) = tokens.get(sep_idx + 1).and_then(|t| is_day(t)) {
+                    let m2_opt = tokens.get(sep_idx + 2).and_then(|t| find_ru_month_in_token(t));
+                    if m1_opt.is_some() || m2_opt.is_some() {
+                        let (m1, m2) = match (m1_opt, m2_opt) {
+                            (Some(a), Some(b)) => (a, b),
+                            (Some(a), None) => (a, a),
+                            (None, Some(b)) => {
+                                if d1 > d2 {
+                                    let prev_m = if b == 1 { 12 } else { b - 1 };
+                                    (prev_m, b)
+                                } else {
+                                    (b, b)
+                                }
+                            }
+                            (None, None) => unreachable!(),
+                        };
+                        let y1 = resolve_year_for_date(cur_y, now_days, m1, d1);
+                        let y2 = if m2 < m1 { y1 + 1 } else { y1 };
+                        let z1 = days_from_civil_f(y1, m1, d1);
+                        let z2 = days_from_civil_f(y2, m2, d2);
+                        let (lo, hi) = if z1 <= z2 { (z1, z2) } else { (z2, z1) };
+                        let mid = (lo + hi + 1) / 2;
+                        let diff = (mid - now_days).max(1) as u32;
+                        return Some(diff.saturating_mul(24));
+                    }
+                }
+            }
+        }
+    }
+
+    for i in 0..tokens.len() {
+        if let Some(d1) = is_day(tokens[i]) {
+            if let Some(m1) = tokens.get(i + 1).and_then(|t| find_ru_month_in_token(t)) {
+                let y1 = resolve_year_for_date(cur_y, now_days, m1, d1);
+                let z1 = days_from_civil_f(y1, m1, d1);
+                let diff = (z1 - now_days).max(1) as u32;
+                return Some(diff.saturating_mul(24));
+            }
+        }
+    }
+
+    None
+}
+
+fn effective_delivery_hours_at(delivery_text: &str, delivery_hours: Option<u32>, now_days: i64) -> Option<u32> {
+    let low = delivery_text.to_lowercase();
+    if let Some(h) = parse_calendar_delivery_hours(&low, now_days) {
         return Some(h);
     }
-    let low = o.delivery_text.to_lowercase();
     if low.contains("сегодня") {
         return Some(12);
     }
@@ -637,41 +783,71 @@ fn effective_delivery_hours(o: &Offer) -> Option<u32> {
     if low.contains("завтра") {
         return Some(24);
     }
+    if let Some(days) = parse_do_n_days(&low) {
+        let start_off = (days / 2).max(2).min(days);
+        let mid_days = (start_off + days + 1) / 2;
+        return Some(mid_days.saturating_mul(24));
+    }
+    delivery_hours
+}
+
+pub fn effective_delivery_hours(o: &Offer) -> Option<u32> {
     let now_days = (std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0) as i64
         + 3 * 3600)
         / 86400;
-    let (cur_y, cur_m, _) = civil_from_days_f(now_days);
-    let month = [
-        ("янв", 1),
-        ("фев", 2),
-        ("мар", 3),
-        ("апр", 4),
-        ("мая", 5),
-        ("май", 5),
-        ("июн", 6),
-        ("июл", 7),
-        ("авг", 8),
-        ("сен", 9),
-        ("окт", 10),
-        ("ноя", 11),
-        ("дек", 12),
-    ]
-    .iter()
-    .find(|(p, _)| low.contains(*p))
-    .map(|(_, m)| *m);
-    if let Some(m1) = month {
-        let day: Option<u32> = low
-            .split(|c: char| !c.is_ascii_digit())
-            .filter(|s| !s.is_empty())
-            .find_map(|s| s.parse::<u32>().ok().filter(|&d| (1..=31).contains(&d)));
-        if let Some(d1) = day {
-            let y1 = if m1 < cur_m && cur_m >= 11 { cur_y + 1 } else { cur_y };
-            let diff = (days_from_civil_f(y1, m1, d1) - now_days).max(0);
-            return Some((diff as u32).max(1) * 24);
-        }
+    effective_delivery_hours_at(&o.delivery_text, o.delivery_hours, now_days)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn midpoint_date_range_rounds_up() {
+        let now_days = days_from_civil_f(2026, 12, 18);
+        assert_eq!(
+            effective_delivery_hours_at("с 23 по 28 декабря", None, now_days),
+            Some(8 * 24)
+        );
+        assert_eq!(
+            effective_delivery_hours_at("23–28 декабря", None, now_days),
+            Some(8 * 24)
+        );
+        assert_eq!(
+            effective_delivery_hours_at("с 23 по 27 декабря", None, now_days),
+            Some(7 * 24)
+        );
+        assert_eq!(
+            effective_delivery_hours_at("с 29 декабря по 3 января", None, now_days),
+            Some(14 * 24)
+        );
+        assert_eq!(
+            effective_delivery_hours_at("29–3 января", None, now_days),
+            Some(14 * 24)
+        );
+        assert_eq!(
+            effective_delivery_hours_at("до 10 дней", Some(240), now_days),
+            Some(8 * 24)
+        );
+        assert_eq!(
+            effective_delivery_hours_at("доставка за 15 ₽, 20 декабря", None, now_days),
+            Some(2 * 24)
+        );
+        assert_eq!(
+            effective_delivery_hours_at("см. на Маркете", None, now_days),
+            None
+        );
+        let oct_days = days_from_civil_f(2026, 10, 15);
+        assert_eq!(
+            effective_delivery_hours_at("10 января", None, oct_days),
+            Some(87 * 24)
+        );
+        assert_eq!(
+            effective_delivery_hours_at("до ПВЗ", Some(72), now_days),
+            Some(72)
+        );
     }
-    None
 }

@@ -12,7 +12,7 @@ pub async fn search(client: &Client, query: &str, _cfg: &SearchConfig) -> Result
         );
         let js_dom = r#"(async () => {
             const t = document.title + ' ' + (document.body?.innerText || '').slice(0, 500);
-            if (/captcha|проверка|robot|security/i.test(t)) {
+            if (/captcha|проверка безопасности|security check|are you a robot|вы не робот|подтвердите, что вы не робот|punish|baxia/i.test(t) || location.href.includes('punish')) {
                 return { captcha: true };
             }
             for (let i = 0; i < 6 && document.querySelectorAll('a[href*="/item/"]').length === 0; i++) {
@@ -128,7 +128,7 @@ pub async fn search(client: &Client, query: &str, _cfg: &SearchConfig) -> Result
     let resp = req.send().await.context("AliExpress: сетевая ошибка")?;
     let status = resp.status();
     if status.as_u16() == 403 || status.as_u16() == 429 {
-        bail!("антибот ({status}) — нажмите «🌐 Открыть браузер для проверок»");
+        bail!("антибот ({status}) — проверьте, установлен ли Chromium-браузер, и повторите поиск");
     }
     if !status.is_success() {
         bail!("HTTP {status}");
@@ -136,7 +136,7 @@ pub async fn search(client: &Client, query: &str, _cfg: &SearchConfig) -> Result
 
     let text = resp.text().await.context("AliExpress: ошибка чтения")?;
     if text.trim_start().starts_with('<') {
-        bail!("нужна проверка — нажмите «🌐 Открыть браузер для проверок»");
+        bail!("нужна проверка — проверьте, установлен ли Chromium-браузер, и повторите поиск");
     }
     let json: Value = serde_json::from_str(&text).context("AliExpress: неверный JSON")?;
     Ok(parse_ali_json(&json))
@@ -157,6 +157,8 @@ fn parse_ali_dom(val: &Value) -> Vec<Offer> {
         }
         let url = if href.starts_with("http") {
             href.to_string()
+        } else if href.starts_with("//") {
+            format!("https:{href}")
         } else {
             format!("https://aliexpress.ru{href}")
         };
@@ -202,21 +204,41 @@ fn parse_delivery_cost(s: &str) -> Option<u64> {
     if low.contains("бесплатн") {
         return Some(0);
     }
-    if let Some(idx) = low.find("от ") {
-        let num = parse_digits(&low[idx..]);
-        if num > 0 {
-            return Some(num);
+    let before_rub = low
+        .split('₽')
+        .next()
+        .filter(|part| part.len() < low.len())
+        .or_else(|| low.split("руб").next().filter(|part| part.len() < low.len()))?;
+    let mut digits_rev = String::new();
+    let mut started = false;
+    for ch in before_rub.chars().rev() {
+        if ch.is_ascii_digit() {
+            started = true;
+            digits_rev.push(ch);
+        } else if started && (ch == ' ' || ch == '\u{00a0}' || ch == '\u{202f}') {
+            continue;
+        } else if started {
+            break;
         }
     }
-    None
+    let digits: String = digits_rev.chars().rev().collect();
+    let num = digits.parse::<u64>().ok()?;
+    if num > 0 { Some(num) } else { None }
 }
 
 fn parse_delivery_days(s: &str) -> Option<u32> {
     let low = s.to_lowercase();
+    if !low.contains("дн") && !low.contains("ден") && !low.contains("day") {
+        return None;
+    }
     if let Some((_, rest)) = low.split_once("до ") {
-        let d: String = rest.chars().skip_while(|c| !c.is_ascii_digit()).take_while(|c| c.is_ascii_digit()).collect();
+        let d: String = rest
+            .chars()
+            .skip_while(|c| !c.is_ascii_digit())
+            .take_while(|c| c.is_ascii_digit())
+            .collect();
         if let Ok(days) = d.parse::<u32>() {
-            return Some(days * 24);
+            return Some(days.saturating_mul(24));
         }
     }
     None

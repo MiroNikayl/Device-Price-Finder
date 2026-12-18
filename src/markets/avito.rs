@@ -6,7 +6,7 @@ use serde_json::Value;
 
 pub async fn search(client: &Client, query: &str, cfg: &SearchConfig) -> Result<Vec<Offer>> {
     if !browser::is_browser_ready(client).await {
-        bail!("нужен браузер — нажмите «🌐 Открыть браузер для проверок»");
+        bail!("нужен браузер — проверьте, установлен ли Chromium-браузер, и повторите поиск");
     }
 
     let region_slug = match cfg.avito_scope {
@@ -42,12 +42,12 @@ pub async fn search(client: &Client, query: &str, cfg: &SearchConfig) -> Result<
             await new Promise(r => setTimeout(r, 250));
         }}
         const t = document.title + ' ' + (document.body?.innerText || '').slice(0, 600);
-        if (/доступ ограничен|проблема с ip|firewall|captcha|я не робот|подтвердите, что вы не робот/i.test(t) || location.href.includes('captcha')) {{
+        if (/доступ ограничен|проблем[аы]?\s+с\s+ip|firewall|captcha|я не робот|подтвердите, что вы не робот/i.test(t) || location.href.includes('captcha')) {{
             return {{ captcha: true }};
         }}
         const wants = {wants_json};
         let filterApplied = false;
-        if (wants.length > 0 && !window.__avitoCondApplied) {{
+        if (wants.length > 0 && window.__avitoCondApplied !== wants[0]) {{
             const findCondBtn = () => Array.from(document.querySelectorAll('button, a, label, span[role="button"]'))
                 .find(el => wants.some(w => (el.innerText || '').trim() === w));
             let hit = findCondBtn();
@@ -69,12 +69,13 @@ pub async fn search(client: &Client, query: &str, cfg: &SearchConfig) -> Result<
                 await new Promise(r => setTimeout(r, 1300));
                 filterApplied = true;
             }}
-        }} else if (wants.length > 0 && window.__avitoCondApplied) {{
+        }} else if (wants.length > 0 && window.__avitoCondApplied === wants[0]) {{
             filterApplied = true;
         }}
         const cards = Array.from(document.querySelectorAll('[data-marker="item"]'));
         if (cards.length === 0) {{
-            const noRes = /ничего не найдено|по вашему запросу ничего/i.test(txt);
+            const bodyTxt = document.body?.innerText || '';
+            const noRes = /ничего не найдено|по вашему запросу ничего/i.test(bodyTxt);
             return {{ items: [], noResults: noRes, debugTitle: document.title, debugCards: 0 }};
         }}
         for (const frac of [0.25, 0.5, 0.75, 1.0]) {{
@@ -180,6 +181,8 @@ fn parse_avito_dom(val: &Value) -> Vec<Offer> {
 
         let url = if href.starts_with("http") {
             href.to_string()
+        } else if href.starts_with("//") {
+            format!("https:{href}")
         } else {
             format!("https://www.avito.ru{href}")
         };
@@ -198,7 +201,7 @@ fn parse_avito_dom(val: &Value) -> Vec<Offer> {
             .and_then(|v| v.as_str())
             .and_then(|s| s.replace(',', ".").parse::<f32>().ok())
             .filter(|&r| r > 0.0 && r <= 5.0);
-        let reviews_count = parse_digits(it.get("sellerRevs").and_then(|v| v.as_str()).unwrap_or("")) as u32;
+        let reviews_count = parse_digits(it.get("sellerRevs").and_then(|v| v.as_str()).unwrap_or(""));
         let seller_name = it
             .get("sellerName")
             .and_then(|v| v.as_str())
@@ -216,8 +219,8 @@ fn parse_avito_dom(val: &Value) -> Vec<Offer> {
             delivery_hours: None,
             delivery_cost_rub: None,
             delivery_text,
-            product_rating: seller_rating,
-            reviews_count,
+            product_rating: None,
+            reviews_count: reviews_count.min(u32::MAX as u64) as u32,
             seller_name,
             seller_rating,
             ref_price_rub: None,
@@ -231,29 +234,34 @@ fn parse_avito_dom(val: &Value) -> Vec<Offer> {
 }
 
 fn detect_explicit_condition(txt: &str) -> Option<AvitoCondition> {
-    if txt.contains("требует ремонта")
+    let has_broken = (txt.contains("разбит") && !txt.contains("не разбит"))
+        || txt.contains("битый")
+        || txt.contains("требует ремонта")
         || txt.contains("на запчасти")
         || txt.contains("под восстановление")
         || txt.contains("не работает")
         || txt.contains("не включается")
-        || txt.contains("разбит")
-        || txt.contains("битый")
         || txt.contains("донор")
         || txt.contains("заблокирован")
-        || txt.contains("icloud")
-    {
+        || txt.contains("icloud");
+    if has_broken {
         Some(AvitoCondition::NeedsRepair)
-    } else if txt.contains("удовлетворительное") {
+    } else if txt.contains("состояние: удовлетворительное") || txt.contains("удовлетворительное состояние") {
         Some(AvitoCondition::Satisfactory)
-    } else if txt.contains("хорошее") {
+    } else if txt.contains("состояние: хорошее") || txt.contains("хорошее состояние") {
         Some(AvitoCondition::Good)
-    } else if txt.contains("отличное") {
+    } else if txt.contains("состояние: отличное") || txt.contains("отличное состояние") {
         Some(AvitoCondition::Excellent)
     } else if txt.contains("как новое") {
         Some(AvitoCondition::LikeNew)
-    } else if txt.contains("новое") || txt.contains("запечатан") {
+    } else if txt.contains("состояние: новое") || txt.contains("запечатан") || txt.contains("абсолютно нов") {
         Some(AvitoCondition::NewOnly)
-    } else if txt.contains("б/у") || txt.contains(" бу ") || txt.contains("с пробегом") {
+    } else if txt.contains("б/у")
+        || txt.contains(" бу ")
+        || txt.contains("(бу)")
+        || txt.contains("бу,")
+        || txt.contains("с пробегом")
+    {
         Some(AvitoCondition::UsedOnly)
     } else {
         None

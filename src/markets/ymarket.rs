@@ -106,7 +106,7 @@ pub async fn search(client: &Client, query: &str, cfg: &SearchConfig) -> Result<
     let resp = req.send().await.context("Yandex Market: сетевая ошибка")?;
     let status = resp.status();
     if status.as_u16() == 403 || status.as_u16() == 429 {
-        bail!("SmartCaptcha ({status}) — нажмите «🌐 Открыть браузер для проверок»");
+        bail!("SmartCaptcha ({status}) — требуется проверка в браузере");
     }
     if !status.is_success() {
         bail!("HTTP {status}");
@@ -114,10 +114,10 @@ pub async fn search(client: &Client, query: &str, cfg: &SearchConfig) -> Result<
 
     let html = resp.text().await.context("Yandex Market: ошибка чтения")?;
     if html.contains("SmartCaptcha") || html.contains("showcaptcha") {
-        bail!("требуется SmartCaptcha — нажмите «🌐 Открыть браузер для проверок»");
+        bail!("требуется пройти SmartCaptcha в браузере");
     }
 
-    Ok(Vec::new())
+    bail!("Яндекс Маркет требует активный браузер (CDP) для рендера карточек")
 }
 
 fn parse_ym_dom(val: &Value) -> Vec<Offer> {
@@ -136,6 +136,8 @@ fn parse_ym_dom(val: &Value) -> Vec<Offer> {
         }
         let url = if href.starts_with("http") {
             href.to_string()
+        } else if href.starts_with("//") {
+            format!("https:{href}")
         } else {
             format!("https://market.yandex.ru{href}")
         };
@@ -151,13 +153,23 @@ fn parse_ym_dom(val: &Value) -> Vec<Offer> {
         } else {
             None
         };
+        let deliv_low = deliv.to_lowercase();
+        let delivery_hours = if deliv_low.contains("сегодня") {
+            Some(12)
+        } else if deliv_low.contains("послезавтра") {
+            Some(48)
+        } else if deliv_low.contains("завтра") {
+            Some(24)
+        } else {
+            None
+        };
         out.push(Offer {
             marketplace: Marketplace::YandexMarket,
             title,
             description,
             image_url,
             price_rub,
-            delivery_hours: if deliv.to_lowercase().contains("завтра") { Some(24) } else { None },
+            delivery_hours,
             delivery_cost_rub,
             delivery_text: if deliv.is_empty() { "см. на Маркете".to_string() } else { deliv },
             product_rating,

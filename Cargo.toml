@@ -1,22 +1,23 @@
 [package]
 name = "device-price-finder"
-version = "0.3.0"
+version = "0.2.0"
 edition = "2021"
 description = "Device Price Finder — парсер маркетплейсов (Wildberries, Ozon, AliExpress, Yandex Market, Avito)"
 
 [dependencies]
-tokio = { version = "1", features = ["full"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "net"] }
 reqwest = { version = "0.12", default-features = false, features = ["json", "gzip", "brotli", "rustls-tls"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 anyhow = "1"
-csv = "1"
 urlencoding = "2"
 eframe = "0.29"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
 open = "5"
 tokio-tungstenite = "0.24"
 futures-util = "0.3"
+
+[target.'cfg(windows)'.dependencies]
 webview2-com = "0.33"
 windows = { version = "0.58", features = [
     "Win32_Foundation",

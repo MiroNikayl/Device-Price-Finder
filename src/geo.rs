@@ -25,7 +25,7 @@ pub async fn resolve_location(client: &Client, query: &str) -> Result<(GeoLocati
     let city_hint = extract_city_hint(trimmed);
     let words: Vec<&str> = trimmed
         .split(|c: char| c.is_whitespace() || c == ',')
-        .filter(|w| w.len() >= 2)
+        .filter(|w| w.chars().count() >= 2)
         .collect();
 
     let (display_name, lat, lon) = resolve_coords(client, trimmed, &city_hint, &words)
@@ -35,7 +35,8 @@ pub async fn resolve_location(client: &Client, query: &str) -> Result<(GeoLocati
     let ym_region_id = guess_yandex_region(&display_name, trimmed);
     let avito_slug = guess_avito_slug(&display_name, trimmed);
     let mut wb_dest = guess_wb_dest(&display_name, trimmed);
-    let pvz_list = if has_street_details(trimmed) {
+    let is_default_moscow_dest = wb_dest == -1257786 && !display_name.to_lowercase().contains("москва");
+    let pvz_list = if has_street_details(trimmed) || is_default_moscow_dest {
         fetch_nearby_wb_pvz(client, lat, lon, wb_dest).await
     } else {
         Vec::new()
@@ -76,7 +77,12 @@ fn extract_city_hint(trimmed: &str) -> String {
     }
     trimmed
         .split_whitespace()
-        .find(|w| w.len() >= 3 && !w.chars().all(|c| c.is_ascii_digit()))
+        .find(|w| {
+            let low = w.to_lowercase();
+            w.chars().count() >= 3
+                && !w.chars().all(|c| c.is_ascii_digit())
+                && !matches!(low.as_str(), "ул." | "улица" | "пр." | "пр-т" | "проспект" | "дом" | "пер.")
+        })
         .unwrap_or(trimmed)
         .to_string()
 }
@@ -207,16 +213,16 @@ async fn geocode_photon(
         let low = name.to_lowercase();
 
         // Обязательно проверяем совпадение города, если он указан
-        if hint_low.len() >= 3 && !low.contains(&hint_low) {
+        if hint_low.chars().count() >= 3 && !low.contains(&hint_low) {
             continue;
         }
 
         let score = query_words
             .iter()
-            .filter(|w| w.len() >= 3 && low.contains(&w.to_lowercase()))
+            .filter(|w| w.chars().count() >= 3 && low.contains(&w.to_lowercase()))
             .count();
 
-        if score > best_score {
+        if best.is_none() || score > best_score {
             best_score = score;
             best = Some((name, lat, lon));
         }
@@ -329,6 +335,8 @@ fn guess_avito_slug(display: &str, raw: &str) -> String {
         "sankt-peterburg"
     } else if s.contains("видное") {
         "vidnoe"
+    } else if s.contains("сочи") {
+        "sochi"
     } else if s.contains("новосибирск") {
         "novosibirsk"
     } else if s.contains("екатеринбург") {
@@ -345,7 +353,7 @@ fn guess_avito_slug(display: &str, raw: &str) -> String {
         "voronezh"
     } else if s.contains("самара") {
         "samara"
-    } else if s.contains("ростов") {
+    } else if s.contains("ростов-на-дону") || s.contains("ростовская") {
         "rostov-na-donu"
     } else if s.contains("уфа") {
         "ufa"
@@ -363,8 +371,6 @@ fn guess_avito_slug(display: &str, raw: &str) -> String {
         "tyumen"
     } else if s.contains("саратов") {
         "saratov"
-    } else if s.contains("сочи") {
-        "sochi"
     } else if s.contains("калининград") {
         "kaliningrad"
     } else if s.contains("тула") {

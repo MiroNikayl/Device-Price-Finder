@@ -190,8 +190,15 @@ pub async fn search(client: &Client, query: &str, _cfg: &SearchConfig) -> Result
                 }}
             }};
             const detailMap = {{}};
-            for (let i = 0; i < candIds.length; i += 8) {{
-                await Promise.all(candIds.slice(i, i + 8).map(async id => {{
+            const hasAny = items.length > 0 || apiJsons.length > 0;
+            if (!hasAny) {{
+                const bodyTxt = document.body?.innerText || '';
+                const noResults = /простите, по вашему запросу товаров сейчас нет|ничего не нашлось/i.test(bodyTxt);
+                return {{ items, apiJsons, detailMap, noResults }};
+            }}
+            const limitedIds = candIds.slice(0, 12);
+            for (let i = 0; i < limitedIds.length; i += 6) {{
+                await Promise.all(limitedIds.slice(i, i + 6).map(async id => {{
                     try {{
                         const r = await fetch('https://www.ozon.ru/api/entrypoint-api.bx/page/json/v2?url=' + encodeURIComponent('/product/' + id + '/'), {{ credentials: 'include' }});
                         if (!r.ok) return;
@@ -289,7 +296,7 @@ pub async fn search(client: &Client, query: &str, _cfg: &SearchConfig) -> Result
     let resp = req.send().await.context("Ozon: сетевая ошибка")?;
     let status = resp.status();
     if status.as_u16() == 403 || status.as_u16() == 429 {
-        bail!("антибот ({status}) — нажмите «🌐 Открыть браузер для проверок»");
+        bail!("антибот ({status}) — проверьте, установлен ли Chromium-браузер, и повторите поиск");
     }
     if !status.is_success() {
         bail!("HTTP {status}");
@@ -409,19 +416,27 @@ fn parse_ozon_json(json: &Value) -> Vec<Offer> {
             }
             let mut delivery_text = "см. на Ozon".to_string();
             if let Some(mb) = item.get("multiButton") {
-                let mb_str = mb.to_string();
-                for m_word in ["завтра", "послезавтра", "сегодня", "январ", "феврал", "март", "апрел", "мая", "июн", "июл", "август", "сентябр", "октябр", "ноябр", "декабр"] {
-                    if let Some(pos) = mb_str.to_lowercase().find(m_word) {
-                        let start = mb_str[..pos].rfind('"').map(|p| p + 1).unwrap_or(0);
-                        let end = mb_str[pos..].find('"').map(|p| pos + p).unwrap_or(mb_str.len());
-                        let cand = mb_str[start..end].trim();
-                        if !cand.is_empty() && cand.len() <= 36 {
+                let mb_low = mb.to_string().to_lowercase();
+                for m_word in ["послезавтра", "завтра", "сегодня", "январ", "феврал", "март", "апрел", "мая", "июн", "июл", "август", "сентябр", "октябр", "ноябр", "декабр"] {
+                    if let Some(pos) = mb_low.find(m_word) {
+                        let start = mb_low[..pos].rfind('"').map(|p| p + 1).unwrap_or(0);
+                        let end = mb_low[pos..].find('"').map(|p| pos + p).unwrap_or(mb_low.len());
+                        let cand = mb_low[start..end].trim();
+                        if !cand.is_empty() && cand.chars().count() <= 36 {
                             delivery_text = cand.to_string();
                             break;
                         }
                     }
                 }
             }
+            let clean_link = link.split('?').next().unwrap_or(link);
+            let full_url = if clean_link.starts_with("http") {
+                clean_link.to_string()
+            } else if clean_link.starts_with("//") {
+                format!("https:{clean_link}")
+            } else {
+                format!("https://www.ozon.ru{clean_link}")
+            };
             out.push(Offer {
                 marketplace: Marketplace::Ozon,
                 title,
@@ -438,7 +453,7 @@ fn parse_ozon_json(json: &Value) -> Vec<Offer> {
                 ref_price_rub: None,
                 discount_pct: None,
                 is_ali_combo: false,
-                url: format!("https://www.ozon.ru{}", link.split('?').next().unwrap_or(link)),
+                url: full_url,
             });
         }
     }
@@ -465,13 +480,31 @@ fn parse_ozon_dom(val: &Value) -> Vec<Offer> {
             .and_then(|s| s.replace(',', ".").parse::<f32>().ok());
         let reviews_count = parse_digits(it.get("revText").and_then(|v| v.as_str()).unwrap_or("")) as u32;
         let deliv = it.get("delivText").and_then(|v| v.as_str()).unwrap_or("").trim();
+        let deliv_low = deliv.to_lowercase();
+        let delivery_hours = if deliv_low.contains("сегодня") {
+            Some(12)
+        } else if deliv_low.contains("послезавтра") {
+            Some(48)
+        } else if deliv_low.contains("завтра") {
+            Some(24)
+        } else {
+            None
+        };
+        let clean_href = href.split('?').next().unwrap_or(href);
+        let full_url = if clean_href.starts_with("http") {
+            clean_href.to_string()
+        } else if clean_href.starts_with("//") {
+            format!("https:{clean_href}")
+        } else {
+            format!("https://www.ozon.ru{clean_href}")
+        };
         out.push(Offer {
             marketplace: Marketplace::Ozon,
             title,
             description,
             image_url,
             price_rub,
-            delivery_hours: if deliv.to_lowercase().contains("завтра") { Some(24) } else { None },
+            delivery_hours,
             delivery_cost_rub: Some(0),
             delivery_text: if deliv.is_empty() { "см. на Ozon".to_string() } else { deliv.to_string() },
             product_rating,
@@ -481,7 +514,7 @@ fn parse_ozon_dom(val: &Value) -> Vec<Offer> {
             ref_price_rub: None,
             discount_pct: None,
             is_ali_combo: false,
-            url: format!("https://www.ozon.ru{}", href.split('?').next().unwrap_or(href)),
+            url: full_url,
         });
     }
     out

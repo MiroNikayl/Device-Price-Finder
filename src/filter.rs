@@ -83,8 +83,6 @@ const TITLE_ACCESSORY_KEYWORDS: &[&str] = &[
     "губки",
     "ресивер",
     "донгл",
-    "аккумулятор для",
-    "батарея для",
     "зарядное для",
     "док-станция",
     "earpad",
@@ -94,7 +92,6 @@ const TITLE_ACCESSORY_KEYWORDS: &[&str] = &[
     "печатная плата",
     "клавиатурная плата",
     "звуковая плата",
-    "плата для",
     "sound pack",
     "sound package",
     "positioning board",
@@ -161,7 +158,7 @@ pub fn is_accessory_or_spare(
             if let Some((before, after)) = title_low.split_once(sep) {
                 let q_tokens: Vec<&str> = q_low
                     .split(|c: char| !c.is_alphanumeric())
-                    .filter(|t| t.len() >= 3)
+                    .filter(|t| t.chars().count() >= 3)
                     .collect();
                 if !q_tokens.is_empty()
                     && q_tokens.iter().any(|t| after.contains(t))
@@ -233,7 +230,7 @@ pub fn title_matches_device(device_name: &str, offer_title: &str, offer_desc: &s
     let tokens: Vec<String> = device_name
         .to_lowercase()
         .split(|c: char| !c.is_alphanumeric())
-        .filter(|t| t.len() >= 2 || (!t.is_empty() && t.chars().all(|c| c.is_ascii_digit())))
+        .filter(|t| t.chars().count() >= 2 || (!t.is_empty() && t.chars().all(|c| c.is_ascii_digit())))
         .map(str::to_string)
         .collect();
 
@@ -336,13 +333,21 @@ pub fn title_matches_device(device_name: &str, offer_title: &str, offer_desc: &s
                 let word_hit = title_words.iter().any(|w| w == &t.as_str() || roman == Some(*w));
                 let pair_hit = tokens
                     .iter()
-                    .position(|x| x == t)
-                    .map(|pos| {
-                        (pos > 0 && title_words.iter().any(|w| *w == format!("{}{}", tokens[pos - 1], t)))
-                            || (pos + 1 < tokens.len()
-                                && title_words.iter().any(|w| *w == format!("{}{}", t, tokens[pos + 1])))
-                    })
-                    .unwrap_or(false);
+                    .enumerate()
+                    .filter(|(_, x)| *x == t)
+                    .any(|(pos, _)| {
+                        let prev_pair = (pos > 0).then(|| format!("{}{}", tokens[pos - 1], t));
+                        let next_pair =
+                            (pos + 1 < tokens.len()).then(|| format!("{}{}", t, tokens[pos + 1]));
+                        prev_pair
+                            .as_deref()
+                            .map(|p| title_words.iter().any(|w| *w == p))
+                            .unwrap_or(false)
+                            || next_pair
+                                .as_deref()
+                                .map(|p| title_words.iter().any(|w| *w == p))
+                                .unwrap_or(false)
+                    });
                 // Исключаем десятичные дроби вроде `2.4 ГГц` или `1.2`
                 let standalone_non_decimal = combined.match_indices(t.as_str()).any(|(idx, _)| {
                     let prev_ch = combined[..idx].chars().next_back();
@@ -369,27 +374,30 @@ pub fn title_matches_device(device_name: &str, offer_title: &str, offer_desc: &s
 }
 
 fn edit_distance_le_1(a: &str, b: &str) -> bool {
-    let ac: Vec<char> = a.chars().collect();
-    let bc: Vec<char> = b.chars().collect();
-    let (la, lb) = (ac.len(), bc.len());
+    let la = a.chars().count();
+    let lb = b.chars().count();
     if la.abs_diff(lb) > 1 {
         return false;
     }
     if la == lb {
-        return ac.iter().zip(bc.iter()).filter(|(x, y)| x != y).count() <= 1;
+        return a.chars().zip(b.chars()).filter(|(x, y)| x != y).count() <= 1;
     }
-    let (short, long) = if la < lb { (&ac, &bc) } else { (&bc, &ac) };
-    let (mut i, mut j, mut diffs) = (0, 0, 0);
-    while i < short.len() && j < long.len() {
-        if short[i] == long[j] {
-            i += 1;
-            j += 1;
+    let (short_s, long_s) = if la < lb { (a, b) } else { (b, a) };
+    let mut si = short_s.chars();
+    let mut li = long_s.chars();
+    let mut sc = si.next();
+    let mut lc = li.next();
+    let mut diffs = 0usize;
+    while let (Some(a_ch), Some(b_ch)) = (sc, lc) {
+        if a_ch == b_ch {
+            sc = si.next();
+            lc = li.next();
         } else {
             diffs += 1;
             if diffs > 1 {
                 return false;
             }
-            j += 1;
+            lc = li.next();
         }
     }
     true
@@ -397,12 +405,19 @@ fn edit_distance_le_1(a: &str, b: &str) -> bool {
 
 pub fn parse_sheet_price_rub(sheet_price: Option<&str>) -> Option<u64> {
     let sp = sheet_price?;
-    let num_str: String = sp
-        .chars()
-        .skip_while(|c| !c.is_ascii_digit())
-        .take_while(|c| c.is_ascii_digit())
-        .collect();
-    let n = num_str.parse::<u64>().ok()?;
+    let mut digits = String::new();
+    let mut started = false;
+    for ch in sp.chars() {
+        if ch.is_ascii_digit() {
+            started = true;
+            digits.push(ch);
+        } else if started && (ch == ' ' || ch == '\u{00a0}' || ch == '\u{202f}') {
+            continue;
+        } else if started {
+            break;
+        }
+    }
+    let n = digits.parse::<u64>().ok()?;
     if n > 0 { Some(n) } else { None }
 }
 
@@ -492,7 +507,7 @@ pub fn filter_and_sort(
         DeliveryPreference::DoesNotMatter => {
             filtered.sort_by_key(|o| {
                 (
-                    o.price_rub + o.delivery_cost_rub.unwrap_or(0),
+                    o.price_rub.saturating_add(o.delivery_cost_rub.unwrap_or(0)),
                     effective_delivery_hours(o).unwrap_or(u32::MAX),
                 )
             });
@@ -508,8 +523,11 @@ pub fn filter_and_sort(
                 }
             }
             filtered.sort_by_key(|o| {
-                let day_bucket = effective_delivery_hours(o).map(|h| (h + 23) / 24).unwrap_or(999);
-                (day_bucket, o.price_rub + o.delivery_cost_rub.unwrap_or(0))
+                let day_bucket = effective_delivery_hours(o).map(|h| h.div_ceil(24)).unwrap_or(999);
+                (
+                    day_bucket,
+                    o.price_rub.saturating_add(o.delivery_cost_rub.unwrap_or(0)),
+                )
             });
         }
     }
@@ -543,22 +561,25 @@ pub fn annotate_and_filter_deals(
         DeliveryPreference::DoesNotMatter => {
             offers.sort_by_key(|o| {
                 (
-                    o.price_rub + o.delivery_cost_rub.unwrap_or(0),
+                    o.price_rub.saturating_add(o.delivery_cost_rub.unwrap_or(0)),
                     effective_delivery_hours(o).unwrap_or(u32::MAX),
                 )
             });
         }
         DeliveryPreference::Faster => {
             offers.sort_by_key(|o| {
-                let day_bucket = effective_delivery_hours(o).map(|h| (h + 23) / 24).unwrap_or(999);
-                (day_bucket, o.price_rub + o.delivery_cost_rub.unwrap_or(0))
+                let day_bucket = effective_delivery_hours(o).map(|h| h.div_ceil(24)).unwrap_or(999);
+                (
+                    day_bucket,
+                    o.price_rub.saturating_add(o.delivery_cost_rub.unwrap_or(0)),
+                )
             });
         }
     }
 
     let mut prices: Vec<u64> = offers
         .iter()
-        .map(|o| o.price_rub + o.delivery_cost_rub.unwrap_or(0))
+        .map(|o| o.price_rub.saturating_add(o.delivery_cost_rub.unwrap_or(0)))
         .collect();
     prices.sort_unstable();
     // Берём 35-й перцентиль (нижнюю треть выдачи), чтобы дорогие перекупы с быстрой доставкой
@@ -566,18 +587,19 @@ pub fn annotate_and_filter_deals(
     let market_anchor = prices[prices.len() / 3];
 
     let ref_price = match parse_sheet_price_rub(sheet_price) {
-        Some(sp) if prices.len() >= 3 => Some((sp + market_anchor) / 2),
+        Some(sp) if prices.len() >= 3 => Some((sp.saturating_add(market_anchor)) / 2),
         Some(sp) => Some(sp),
         None if prices.len() >= 3 => Some(market_anchor),
         None => None,
     };
 
     for o in &mut offers {
-        let total = o.price_rub + o.delivery_cost_rub.unwrap_or(0);
+        let total = o.price_rub.saturating_add(o.delivery_cost_rub.unwrap_or(0));
         o.ref_price_rub = ref_price;
         o.discount_pct = ref_price.and_then(|rp| {
             if rp > 0 {
-                Some((((rp as i64 - total as i64) * 100) / rp as i64) as i32)
+                let diff = (rp as i128).saturating_sub(total as i128);
+                Some(((diff.saturating_mul(100)) / (rp as i128)).clamp(i32::MIN as i128, i32::MAX as i128) as i32)
             } else {
                 None
             }

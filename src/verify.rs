@@ -1,8 +1,7 @@
 use crate::browser;
-use crate::filter::is_accessory_or_spare;
+use crate::filter::{effective_delivery_hours, is_accessory_or_spare};
 use crate::models::{
-    AvitoCondition, DeliveryCostFilter, DeliveryPreference, FastDeliveryMaxDays, Marketplace,
-    Offer, SearchConfig,
+    AvitoCondition, DeliveryCostFilter, ItemCondition, Marketplace, Offer, SearchConfig,
 };
 use reqwest::Client;
 
@@ -75,23 +74,22 @@ pub async fn verify_top_offers(
                     DeliveryCostFilter::FreeOnly => updated.delivery_cost_rub.unwrap_or(0) == 0,
                     DeliveryCostFilter::MaxRub(max_c) => updated.delivery_cost_rub.unwrap_or(0) <= max_c,
                 };
-                let deliv_speed_ok = if cfg.delivery_pref == DeliveryPreference::Faster {
-                    match cfg.fast_delivery_max {
-                        FastDeliveryMaxDays::Any => true,
-                        FastDeliveryMaxDays::UpTo3Days => {
-                            updated.delivery_hours.map(|h| h <= 72).unwrap_or(true)
-                        }
-                        FastDeliveryMaxDays::UpTo7Days => {
-                            updated.delivery_hours.map(|h| h <= 168).unwrap_or(true)
-                        }
+                let avito_deliv_ok = !cfg.avito_delivery_only
+                    || updated.marketplace != Marketplace::Avito
+                    || updated.has_avito_delivery == Some(true);
+                let deliv_speed_ok = match cfg.max_delivery_days {
+                    Some(max_days) if updated.marketplace != Marketplace::Avito => {
+                        effective_delivery_hours(&updated)
+                            .map(|h| h <= max_days.saturating_mul(24))
+                            .unwrap_or(false)
                     }
-                } else {
-                    true
+                    _ => true,
                 };
                 if seller_ok
                     && reviews_ok
                     && combo_ok
                     && deliv_cost_ok
+                    && avito_deliv_ok
                     && deliv_speed_ok
                     && updated.price_rub > 0
                 {
@@ -322,8 +320,7 @@ async fn verify_one(
         }
     }
 
-    // Проверка состояния на Avito (Новое / Как новое / Отличное / Хорошее / Удовлетворительное / Б/у / Требует ремонта)
-    if offer.marketplace == Marketplace::Avito && avito_cond != AvitoCondition::Any {
+    if offer.marketplace == Marketplace::Avito {
         let s_low = snippet
             .replace(['\u{00a0}', '\u{202f}', '\t', '\r', '\n'], " ")
             .to_lowercase();
@@ -331,7 +328,10 @@ async fn verify_one(
             s_low.contains(&format!("состояние: {kw}"))
                 || s_low.contains(&format!("состояние {kw}"))
         };
-        let detected = if has_cond("требует ремонта") || has_cond("на запчасти") {
+        let detected = if has_cond("требует ремонта")
+            || has_cond("требуется ремонт")
+            || has_cond("на запчасти")
+        {
             Some(AvitoCondition::NeedsRepair)
         } else if has_cond("удовлетворительное") {
             Some(AvitoCondition::Satisfactory)
@@ -349,13 +349,23 @@ async fn verify_one(
             None
         };
         if let Some(real) = detected {
-            let ok = match avito_cond {
-                AvitoCondition::Any => true,
-                AvitoCondition::UsedOnly => real != AvitoCondition::NewOnly,
-                other => real == other,
-            };
-            if !ok {
-                return VerifyOutcome::Reject;
+            offer.condition = Some(match real {
+                AvitoCondition::NewOnly => ItemCondition::New,
+                AvitoCondition::LikeNew => ItemCondition::LikeNew,
+                AvitoCondition::NeedsRepair => ItemCondition::NeedsRepair,
+                _ => ItemCondition::Used,
+            });
+            if avito_cond != AvitoCondition::Any {
+                let ok = match avito_cond {
+                    AvitoCondition::Any => true,
+                    AvitoCondition::UsedOnly => {
+                        real != AvitoCondition::NewOnly && real != AvitoCondition::NeedsRepair
+                    }
+                    other => real == other,
+                };
+                if !ok {
+                    return VerifyOutcome::Reject;
+                }
             }
         }
     }
@@ -372,7 +382,11 @@ async fn verify_one(
         if real_price > 0 {
             offer.price_rub = real_price;
             if !offer.delivery_text.contains("проверено") {
-                offer.delivery_text = format!("{} · ✔ проверено", offer.delivery_text);
+                if offer.delivery_text.trim().is_empty() {
+                    offer.delivery_text = "✔ проверено".to_string();
+                } else {
+                    offer.delivery_text = format!("{} · ✔ проверено", offer.delivery_text);
+                }
             }
         }
     }
@@ -390,11 +404,17 @@ async fn verify_one(
     }
     if let Some(dd) = val.get("delivDate").and_then(|v| v.as_str()) {
         if !dd.is_empty() {
-            offer.delivery_text = if offer.delivery_text.contains("проверено") {
+            let new_text = if offer.delivery_text.contains("проверено") {
                 format!("{dd} · ✔ проверено")
             } else {
                 dd.to_string()
             };
+            let prev_hours = offer.delivery_hours;
+            offer.delivery_text = new_text;
+            offer.delivery_hours = None;
+            if effective_delivery_hours(&offer).is_none() {
+                offer.delivery_hours = prev_hours;
+            }
         }
     }
 

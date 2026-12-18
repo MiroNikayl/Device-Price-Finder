@@ -34,11 +34,31 @@ pub enum DeliveryPreference {
     DoesNotMatter,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum ViewMode {
+    #[default]
+    List,
+    Grid,
+    Compact,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum FastDeliveryMaxDays {
-    Any,
-    UpTo3Days,
-    UpTo7Days,
+pub enum ItemCondition {
+    New,
+    LikeNew,
+    Used,
+    NeedsRepair,
+}
+
+impl ItemCondition {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::New => "Новое",
+            Self::LikeNew => "Как новое",
+            Self::Used => "Б/У",
+            Self::NeedsRepair => "На запчасти",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -143,7 +163,8 @@ impl AvitoCategory {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct GeoLocation {
     pub query: String,
     pub display_name: String,
@@ -155,16 +176,32 @@ pub struct GeoLocation {
     pub avito_slug: String,
 }
 
+impl Default for GeoLocation {
+    fn default() -> Self {
+        Self {
+            query: "Москва".to_string(),
+            display_name: "Москва (по умолчанию)".to_string(),
+            lat: 55.7558,
+            lon: 37.6173,
+            wb_dest: -1257786,
+            nearest_pvz: None,
+            ym_region_id: 213,
+            avito_slug: "moskva".to_string(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SearchConfig {
     pub marketplaces: Vec<Marketplace>,
     pub location: GeoLocation,
     pub delivery_pref: DeliveryPreference,
-    pub fast_delivery_max: FastDeliveryMaxDays,
+    pub max_delivery_days: Option<u32>,
     pub delivery_cost_filter: DeliveryCostFilter,
     pub avito_scope: AvitoScope,
     pub avito_condition: AvitoCondition,
     pub avito_category: AvitoCategory,
+    pub avito_delivery_only: bool,
     pub only_great_deals: bool,
     pub min_deal_discount_pct: u32,
     pub hide_ali_combo: bool,
@@ -184,20 +221,41 @@ pub struct Device {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Offer {
     pub marketplace: Marketplace,
+    #[serde(default)]
     pub title: String,
+    #[serde(default)]
     pub description: String,
+    #[serde(default)]
     pub image_url: String,
+    #[serde(default)]
     pub price_rub: u64,
+    #[serde(default)]
     pub delivery_hours: Option<u32>,
+    #[serde(default)]
     pub delivery_cost_rub: Option<u64>,
+    #[serde(default)]
     pub delivery_text: String,
+    #[serde(default)]
     pub product_rating: Option<f32>,
+    #[serde(default)]
     pub reviews_count: u32,
+    #[serde(default)]
     pub seller_name: String,
+    #[serde(default)]
     pub seller_rating: Option<f32>,
+    #[serde(default)]
     pub ref_price_rub: Option<u64>,
+    #[serde(default)]
     pub discount_pct: Option<i32>,
+    #[serde(default)]
     pub is_ali_combo: bool,
+    #[serde(default)]
+    pub condition: Option<ItemCondition>,
+    #[serde(default)]
+    pub has_avito_delivery: Option<bool>,
+    #[serde(default)]
+    pub location_text: Option<String>,
+    #[serde(default)]
     pub url: String,
 }
 

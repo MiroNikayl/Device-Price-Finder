@@ -50,10 +50,6 @@ pub async fn search(client: &Client, query: &str, cfg: &SearchConfig) -> Result<
             }
         }
 
-        let search_url = format!(
-            "https://www.wildberries.ru/catalog/0/search.aspx?search={}&sort=priceup",
-            urlencoding::encode(query)
-        );
         let js_dom_body = r#"(async () => {
             const txt = document.body ? document.body.innerText : '';
             if (/почти готово|captcha|доступ ограничен/i.test(document.title + ' ' + txt.slice(0, 400))) {
@@ -144,18 +140,47 @@ pub async fn search(client: &Client, query: &str, cfg: &SearchConfig) -> Result<
         })()"#;
 
         let js_dom = format!("(() => {{ const wbDest = {}; return {}; }})()", cfg.location.wb_dest, js_dom_body);
-        let dom_val = browser::navigate_and_eval(client, "wildberries.ru", &search_url, &js_dom).await?;
-        if dom_val.get("captcha").and_then(|v| v.as_bool()) == Some(true) {
-            bail!("нужно пройти проверку в окне браузера на Wildberries");
+        let search_url_price = format!(
+            "https://www.wildberries.ru/catalog/0/search.aspx?search={}&sort=priceup",
+            urlencoding::encode(query)
+        );
+        let search_url_pop = format!(
+            "https://www.wildberries.ru/catalog/0/search.aspx?search={}&sort=popular",
+            urlencoding::encode(query)
+        );
+
+        let mut merged = Vec::new();
+        let mut seen_urls = std::collections::HashSet::new();
+        let mut last_err: Option<anyhow::Error> = None;
+
+        for search_url in [search_url_price, search_url_pop] {
+            let dom_val = match browser::navigate_and_eval(client, "wildberries.ru", &search_url, &js_dom).await {
+                Ok(v) => v,
+                Err(e) => {
+                    last_err = Some(e);
+                    continue;
+                }
+            };
+            if dom_val.get("captcha").and_then(|v| v.as_bool()) == Some(true) {
+                if merged.is_empty() {
+                    bail!("нужно пройти проверку в окне браузера на Wildberries");
+                }
+                break;
+            }
+            for o in parse_wb_dom(&dom_val) {
+                if seen_urls.insert(o.url.clone()) {
+                    merged.push(o);
+                }
+            }
         }
-        let parsed = parse_wb_dom(&dom_val);
-        if parsed.is_empty() {
-            let dt = dom_val.get("debugTitle").and_then(|v| v.as_str()).unwrap_or("");
-            let dl = dom_val.get("debugLen").and_then(|v| v.as_u64()).unwrap_or(0);
-            let dk = dom_val.get("debugLinks").and_then(|v| v.as_u64()).unwrap_or(0);
-            bail!("WB 0 карточек (title='{dt}', bodyLen={dl}, links={dk})");
+
+        if merged.is_empty() {
+            if let Some(e) = last_err {
+                return Err(e);
+            }
+            bail!("товары не найдены");
         }
-        return Ok(parsed);
+        return Ok(merged);
     }
 
     let (r_price, r_pop) = tokio::join!(
@@ -191,7 +216,7 @@ pub async fn search(client: &Client, query: &str, cfg: &SearchConfig) -> Result<
     if !merged.is_empty() {
         return Ok(merged);
     }
-    bail!("WB: не удалось получить выдачу — проверьте, установлен ли Chromium-браузер, и повторите поиск")
+    bail!("не удалось получить выдачу — проверьте, установлен ли Chromium-браузер, и повторите поиск")
 }
 
 fn parse_wb_json(json: &Value) -> Vec<Offer> {
@@ -253,6 +278,7 @@ fn parse_wb_json(json: &Value) -> Vec<Offer> {
             .map(|r| r as f32)
             .filter(|&r| r > 0.0);
 
+        let condition = crate::filter::detect_marketplace_condition(&title);
         out.push(Offer {
             marketplace: Marketplace::Wildberries,
             title,
@@ -269,6 +295,9 @@ fn parse_wb_json(json: &Value) -> Vec<Offer> {
             ref_price_rub: None,
             discount_pct: None,
             is_ali_combo: false,
+            condition,
+            has_avito_delivery: None,
+            location_text: None,
             url: format!("https://www.wildberries.ru/catalog/{id}/detail.aspx"),
         });
     }
@@ -302,6 +331,7 @@ fn parse_wb_dom(val: &Value) -> Vec<Offer> {
             .filter(|&h| h > 0)
             .map(|h| h as u32)
             .or_else(|| estimate_delivery_hours(deliv));
+        let condition = crate::filter::detect_marketplace_condition(&title);
         out.push(Offer {
             marketplace: Marketplace::Wildberries,
             title,
@@ -318,6 +348,9 @@ fn parse_wb_dom(val: &Value) -> Vec<Offer> {
             ref_price_rub: None,
             discount_pct: None,
             is_ali_combo: false,
+            condition,
+            has_avito_delivery: None,
+            location_text: None,
             url: format!("https://www.wildberries.ru/catalog/{id}/detail.aspx"),
         });
     }

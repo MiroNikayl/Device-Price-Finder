@@ -3,32 +3,37 @@
 mod browser;
 mod filter;
 mod geo;
+mod history;
 mod markets;
 mod models;
+mod settings;
 mod verify;
 mod webview_host;
 
 use eframe::egui;
+use history::SearchHistory;
 use models::{
     AvitoCategory, AvitoCondition, AvitoScope, DeliveryCostFilter, DeliveryPreference,
-    FastDeliveryMaxDays, GeoLocation, Marketplace, Offer, SearchConfig,
+    GeoLocation, ItemCondition, Marketplace, Offer, SearchConfig, ViewMode,
 };
 use reqwest::Client;
+use settings::PersistedSettings;
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 enum WorkerMsg {
     LocationResolved(GeoLocation),
     GeoError(String),
     Progress(u64, f32, String),
-    SingleDeviceDone(u64, String, Vec<Offer>, Vec<String>),
+    SingleDeviceDone(u64, String, String, Vec<Offer>, Vec<String>),
     ScanAborted(u64),
 }
 
 struct DisplayOffer {
     offer: Offer,
     total_price_rub: u64,
+    location_display: String,
     delivery_display: String,
     rating_display: String,
     seller_display: String,
@@ -54,13 +59,24 @@ fn build_display_offers(offers: Vec<Offer>) -> (Vec<DisplayOffer>, [usize; 5]) {
             Some(0) | None => String::new(),
             Some(c) => format!(" · доставка ~{c} ₽"),
         };
+        let location_display = o
+            .location_text
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| format!("📍 {s}"))
+            .unwrap_or_default();
         let d_disp = format_delivery_with_dates(&o);
         let is_placeholder_deliv = matches!(
             d_disp.trim(),
-            "см. на Avito" | "см. на WB" | "см. на Ozon" | "доставка AliExpress"
+            "см. на Avito" | "см. на WB" | "см. на Ozon" | "доставка AliExpress" | ""
         ) && d_cost.is_empty();
         let delivery_display = if !is_placeholder_deliv && !d_disp.trim().is_empty() {
-            format!("🚚 {d_disp}{d_cost}")
+            if d_disp.trim() == "✔ проверено" {
+                "✔ проверено".to_string()
+            } else {
+                format!("🚚 {d_disp}{d_cost}")
+            }
         } else {
             String::new()
         };
@@ -75,6 +91,7 @@ fn build_display_offers(offers: Vec<Offer>) -> (Vec<DisplayOffer>, [usize; 5]) {
         out.push(DisplayOffer {
             offer: o,
             total_price_rub,
+            location_display,
             delivery_display,
             rating_display,
             seller_display,
@@ -138,6 +155,7 @@ struct AppState {
     avito_scope: AvitoScope,
     avito_condition: AvitoCondition,
     avito_category: AvitoCategory,
+    avito_delivery_only: bool,
 
     // Гео
     address_input: String,
@@ -146,13 +164,21 @@ struct AppState {
 
     // Сортировки и фильтры
     delivery_pref: DeliveryPreference,
-    fast_delivery_max: FastDeliveryMaxDays,
+    max_delivery_days_enabled: bool,
+    max_delivery_days_input: String,
     delivery_cost_mode: u8,
     delivery_cost_max_input: String,
     min_deal_discount_pct: u32,
     hide_ali_combo: bool,
     allow_no_reviews: bool,
     min_seller_rating: f32,
+    view_mode: ViewMode,
+
+    // Пассивное сохранение настроек и история
+    last_saved_settings: PersistedSettings,
+    settings_dirty_since: Option<Instant>,
+    history: SearchHistory,
+    viewing_cache_ts: Option<u64>,
 
     // Поиск девайса
     device_query: String,
@@ -221,38 +247,38 @@ impl AppState {
             .expect("reqwest client");
 
         let inbox = Arc::new(Mutex::new(Vec::new()));
+        let saved = settings::load();
+        let history = history::load();
 
         Self {
             rt,
             client,
-            use_wb: true,
-            use_ozon: true,
-            use_ali: true,
-            use_ym: true,
-            use_avito: true,
-            avito_scope: AvitoScope::MyCity,
-            avito_condition: AvitoCondition::Any,
-            avito_category: AvitoCategory::All,
-            address_input: "Москва".to_string(),
-            location: GeoLocation {
-                query: "Москва".to_string(),
-                display_name: "Москва (по умолчанию)".to_string(),
-                lat: 55.7558,
-                lon: 37.6173,
-                wb_dest: -1257786,
-                nearest_pvz: None,
-                ym_region_id: 213,
-                avito_slug: "moskva".to_string(),
-            },
+            use_wb: saved.use_wb,
+            use_ozon: saved.use_ozon,
+            use_ali: saved.use_ali,
+            use_ym: saved.use_ym,
+            use_avito: saved.use_avito,
+            avito_scope: saved.avito_scope,
+            avito_condition: saved.avito_condition,
+            avito_category: saved.avito_category,
+            avito_delivery_only: saved.avito_delivery_only,
+            address_input: saved.address_input.clone(),
+            location: saved.location.clone(),
             geo_busy: false,
-            delivery_pref: DeliveryPreference::DoesNotMatter,
-            fast_delivery_max: FastDeliveryMaxDays::Any,
-            delivery_cost_mode: 0,
-            delivery_cost_max_input: "200".to_string(),
+            delivery_pref: saved.delivery_pref,
+            max_delivery_days_enabled: saved.max_delivery_days_enabled,
+            max_delivery_days_input: saved.max_delivery_days_input.clone(),
+            delivery_cost_mode: saved.delivery_cost_mode,
+            delivery_cost_max_input: saved.delivery_cost_max_input.clone(),
             min_deal_discount_pct: 30,
-            hide_ali_combo: false,
-            allow_no_reviews: false,
-            min_seller_rating: 4.3,
+            hide_ali_combo: saved.hide_ali_combo,
+            allow_no_reviews: saved.allow_no_reviews,
+            min_seller_rating: saved.min_seller_rating,
+            view_mode: saved.view_mode,
+            last_saved_settings: saved,
+            settings_dirty_since: None,
+            history,
+            viewing_cache_ts: None,
             device_query: String::new(),
             last_query: String::new(),
             is_scanning: false,
@@ -293,6 +319,57 @@ impl AppState {
         out
     }
 
+    fn snapshot_settings(&self) -> PersistedSettings {
+        PersistedSettings {
+            use_wb: self.use_wb,
+            use_ozon: self.use_ozon,
+            use_ali: self.use_ali,
+            use_ym: self.use_ym,
+            use_avito: self.use_avito,
+            avito_scope: self.avito_scope,
+            avito_condition: self.avito_condition,
+            avito_category: self.avito_category,
+            avito_delivery_only: self.avito_delivery_only,
+            address_input: self.address_input.clone(),
+            location: self.location.clone(),
+            delivery_pref: self.delivery_pref,
+            max_delivery_days_enabled: self.max_delivery_days_enabled,
+            max_delivery_days_input: self.max_delivery_days_input.clone(),
+            delivery_cost_mode: self.delivery_cost_mode,
+            delivery_cost_max_input: self.delivery_cost_max_input.clone(),
+            hide_ali_combo: self.hide_ali_combo,
+            allow_no_reviews: self.allow_no_reviews,
+            min_seller_rating: self.min_seller_rating,
+            view_mode: self.view_mode,
+        }
+    }
+
+    fn maybe_persist_settings(&mut self, ctx: Option<&egui::Context>, force: bool) {
+        let current = self.snapshot_settings();
+        if current != self.last_saved_settings {
+            if force {
+                if settings::save(&current) {
+                    self.last_saved_settings = current;
+                }
+                self.settings_dirty_since = None;
+            } else {
+                let since = self.settings_dirty_since.get_or_insert_with(Instant::now);
+                let debounce = Duration::from_millis(500);
+                let elapsed = since.elapsed();
+                if elapsed >= debounce {
+                    if settings::save(&current) {
+                        self.last_saved_settings = current;
+                    }
+                    self.settings_dirty_since = None;
+                } else if let Some(c) = ctx {
+                    c.request_repaint_after(debounce.saturating_sub(elapsed));
+                }
+            }
+        } else {
+            self.settings_dirty_since = None;
+        }
+    }
+
     fn build_config(&self) -> SearchConfig {
         let delivery_cost_filter = match self.delivery_cost_mode {
             1 => DeliveryCostFilter::FreeOnly,
@@ -301,15 +378,25 @@ impl AppState {
             ),
             _ => DeliveryCostFilter::Any,
         };
+        let max_delivery_days = if self.max_delivery_days_enabled {
+            self.max_delivery_days_input
+                .trim()
+                .parse::<u32>()
+                .ok()
+                .filter(|&d| d > 0)
+        } else {
+            None
+        };
         SearchConfig {
             marketplaces: self.selected_marketplaces(),
             location: self.location.clone(),
             delivery_pref: self.delivery_pref,
-            fast_delivery_max: self.fast_delivery_max,
+            max_delivery_days,
             delivery_cost_filter,
             avito_scope: self.avito_scope,
             avito_condition: self.avito_condition,
             avito_category: self.avito_category,
+            avito_delivery_only: self.avito_delivery_only,
             only_great_deals: false,
             min_deal_discount_pct: self.min_deal_discount_pct,
             hide_ali_combo: self.hide_ali_combo,
@@ -376,6 +463,35 @@ impl AppState {
         self.mp_counts = counts;
     }
 
+    fn open_cached_search(&mut self, idx: usize) {
+        let Some(entry) = self.history.cached_searches.get(idx).cloned() else {
+            return;
+        };
+        self.device_query = entry.query.clone();
+        self.last_query = entry.query.clone();
+        self.raw_verified_offers = entry.raw_offers;
+        self.warnings.clear();
+        self.result_filter_mps.clear();
+        self.viewing_cache_ts = Some(entry.timestamp_unix);
+        self.reapply_local_filters();
+        let count = self.display_offers.len();
+        self.status_line = format!(
+            "Открыт кэш «{}» ({}): предложений — {count}",
+            entry.query,
+            history::format_relative_time(entry.timestamp_unix)
+        );
+    }
+
+    fn close_results_to_history(&mut self) {
+        self.raw_verified_offers.clear();
+        self.display_offers.clear();
+        self.mp_counts = [0; 5];
+        self.warnings.clear();
+        self.result_filter_mps.clear();
+        self.viewing_cache_ts = None;
+        self.status_line = "Выберите маркетплейсы и введите название товара.".to_string();
+    }
+
     fn search_device(&mut self, ctx: egui::Context) {
         let query = self.device_query.trim().to_string();
         if query.is_empty() || self.is_scanning {
@@ -397,6 +513,9 @@ impl AppState {
         self.search_id = self.search_id.wrapping_add(1);
         let my_search_id = self.search_id;
         self.last_query = query.clone();
+        self.viewing_cache_ts = None;
+        self.history.record_query(&query);
+        history::save(&self.history);
         self.is_scanning = true;
         self.scan_progress = 0.05;
         self.raw_verified_offers.clear();
@@ -470,10 +589,17 @@ impl AppState {
                 browser::close_browser_if_launched(&client).await;
             }
             guard.completed = true;
+            let search_city = cfg.location.display_name.clone();
             inbox
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .push(WorkerMsg::SingleDeviceDone(my_search_id, query, merged_raw, warnings));
+                .push(WorkerMsg::SingleDeviceDone(
+                    my_search_id,
+                    query,
+                    search_city,
+                    merged_raw,
+                    warnings,
+                ));
             ctx.request_repaint();
         });
         self.search_abort = Some(join.abort_handle());
@@ -619,7 +745,7 @@ impl AppState {
                         self.status_line = msg;
                     }
                 }
-                WorkerMsg::SingleDeviceDone(sid, query, merged_raw, warnings) => {
+                WorkerMsg::SingleDeviceDone(sid, query, search_city, merged_raw, warnings) => {
                     if sid != self.search_id {
                         continue;
                     }
@@ -627,8 +753,35 @@ impl AppState {
                     self.search_abort = None;
                     self.scan_progress = 1.0;
                     self.raw_verified_offers = merged_raw;
+                    self.viewing_cache_ts = None;
                     self.reapply_local_filters();
                     let count = self.display_offers.len();
+                    let min_price_rub = self
+                        .display_offers
+                        .iter()
+                        .map(|d| d.total_price_rub)
+                        .min();
+                    let mut mps = Vec::new();
+                    for mp in [
+                        Marketplace::Wildberries,
+                        Marketplace::Ozon,
+                        Marketplace::AliExpress,
+                        Marketplace::YandexMarket,
+                        Marketplace::Avito,
+                    ] {
+                        if self.mp_counts[mp_index(mp)] > 0 {
+                            mps.push(mp);
+                        }
+                    }
+                    self.history.record_results(
+                        &query,
+                        &search_city,
+                        self.raw_verified_offers.clone(),
+                        min_price_rub,
+                        count,
+                        mps,
+                    );
+                    history::save(&self.history);
                     self.warnings = warnings;
                     self.status_line =
                         format!("Поиск «{query}» завершён: найдено предложений — {count}");
@@ -648,6 +801,7 @@ impl AppState {
 
 impl eframe::App for AppState {
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.maybe_persist_settings(None, true);
         if let Some(handle) = self.search_abort.take() {
             handle.abort();
         }
@@ -680,6 +834,7 @@ impl eframe::App for AppState {
                     .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded)
                     .show(ui, |ui| {
                         let card_w = (ui.available_width() - 10.0).max(260.0);
+                        let mut filter_changed = false;
 
                         ui.allocate_ui_with_layout(
                             egui::vec2(card_w, 38.0),
@@ -825,6 +980,12 @@ impl eframe::App for AppState {
                                             AvitoScope::AllRussia,
                                             "По всей России",
                                         );
+                                        filter_changed |= ui
+                                            .checkbox(
+                                                &mut self.avito_delivery_only,
+                                                "Только с Авито Доставкой",
+                                            )
+                                            .changed();
                                         ui.add_space(2.0);
                                         let combo_w = (sub_inner - 78.0).max(120.0);
                                         ui.horizontal(|ui| {
@@ -931,7 +1092,6 @@ impl eframe::App for AppState {
                             }
                         });
 
-                        let mut filter_changed = false;
                         panel_card(ui, card_w, |ui, inner_w| {
                             ui.label(
                                 egui::RichText::new("Фильтры и сортировка")
@@ -960,31 +1120,73 @@ impl eframe::App for AppState {
                                     "Сначала быстрая доставка",
                                 )
                                 .changed();
-                            if self.delivery_pref == DeliveryPreference::Faster {
-                                ui.indent("fast_deliv_sub", |ui| {
-                                    filter_changed |= ui
-                                        .radio_value(
-                                            &mut self.fast_delivery_max,
-                                            FastDeliveryMaxDays::Any,
-                                            "Любой срок",
-                                        )
-                                        .changed();
-                                    filter_changed |= ui
-                                        .radio_value(
-                                            &mut self.fast_delivery_max,
-                                            FastDeliveryMaxDays::UpTo3Days,
-                                            "До 3 дней",
-                                        )
-                                        .changed();
-                                    filter_changed |= ui
-                                        .radio_value(
-                                            &mut self.fast_delivery_max,
-                                            FastDeliveryMaxDays::UpTo7Days,
-                                            "До недели",
-                                        )
-                                        .changed();
-                                });
-                            }
+
+                            ui.add_space(6.0);
+                            ui.label(
+                                egui::RichText::new("Лимит срока доставки")
+                                    .small()
+                                    .strong()
+                                    .color(egui::Color32::from_rgb(148, 163, 184)),
+                            )
+                            .on_hover_text(
+                                "Фильтрует WB, Ozon, AliExpress и Я.Маркет по середине диапазона дат. Объявления Avito не скрываются, т.к. Avito не указывает дни доставки в выдаче.",
+                            );
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 5.0;
+                                filter_changed |= ui
+                                    .checkbox(&mut self.max_delivery_days_enabled, "До (дн.):")
+                                    .changed();
+                                let days_resp = ui.add(
+                                    egui::TextEdit::singleline(&mut self.max_delivery_days_input)
+                                        .desired_width(40.0)
+                                        .margin(egui::Margin::symmetric(6.0, 3.0)),
+                                );
+                                if days_resp.changed() {
+                                    self.max_delivery_days_input
+                                        .retain(|c| c.is_ascii_digit());
+                                    if !self.max_delivery_days_input.is_empty() {
+                                        self.max_delivery_days_enabled = true;
+                                    }
+                                    filter_changed = true;
+                                }
+                                for preset in [3u32, 7, 14] {
+                                    let active = self.max_delivery_days_enabled
+                                        && self.max_delivery_days_input.trim() == preset.to_string();
+                                    let btn = egui::Button::new(
+                                        egui::RichText::new(format!("{preset}д"))
+                                            .size(11.0)
+                                            .color(if active {
+                                                egui::Color32::WHITE
+                                            } else {
+                                                egui::Color32::from_rgb(148, 163, 184)
+                                            }),
+                                    )
+                                    .fill(if active {
+                                        egui::Color32::from_rgb(79, 70, 229)
+                                    } else {
+                                        egui::Color32::from_rgb(23, 29, 46)
+                                    })
+                                    .stroke(egui::Stroke::new(
+                                        1.0_f32,
+                                        if active {
+                                            egui::Color32::from_rgb(129, 140, 248)
+                                        } else {
+                                            egui::Color32::from_rgb(44, 53, 78)
+                                        },
+                                    ))
+                                    .rounding(6.0)
+                                    .min_size(egui::vec2(28.0, 22.0));
+                                    if ui.add(btn).clicked() {
+                                        if active {
+                                            self.max_delivery_days_enabled = false;
+                                        } else {
+                                            self.max_delivery_days_enabled = true;
+                                            self.max_delivery_days_input = preset.to_string();
+                                        }
+                                        filter_changed = true;
+                                    }
+                                }
+                            });
 
                             ui.add_space(6.0);
                             ui.label(
@@ -1002,13 +1204,16 @@ impl eframe::App for AppState {
                                 filter_changed |= ui
                                     .radio_value(&mut self.delivery_cost_mode, 2, "До (₽):")
                                     .changed();
-                                filter_changed |= ui
-                                    .add(
-                                        egui::TextEdit::singleline(&mut self.delivery_cost_max_input)
-                                            .desired_width(68.0)
-                                            .margin(egui::Margin::symmetric(6.0, 3.0)),
-                                    )
-                                    .changed();
+                                let cost_resp = ui.add(
+                                    egui::TextEdit::singleline(&mut self.delivery_cost_max_input)
+                                        .desired_width(68.0)
+                                        .margin(egui::Margin::symmetric(6.0, 3.0)),
+                                );
+                                if cost_resp.changed() {
+                                    self.delivery_cost_max_input.retain(|c| c.is_ascii_digit());
+                                    self.delivery_cost_mode = 2;
+                                    filter_changed = true;
+                                }
                             });
 
                             ui.add_space(8.0);
@@ -1031,10 +1236,13 @@ impl eframe::App for AppState {
                             ui.separator();
                             ui.add_space(4.0);
                             ui.label(
-                                egui::RichText::new("Мин. рейтинг продавца")
+                                egui::RichText::new("Мин. рейтинг продавца (Avito / Ali)")
                                     .small()
                                     .strong()
                                     .color(egui::Color32::from_rgb(148, 163, 184)),
+                            )
+                            .on_hover_text(
+                                "Фильтрует продавцов Avito (и проверенные магазины AliExpress). Для WB, Ozon и Я.Маркета используется рейтинг товара ≥ 4.0.",
                             );
                             ui.horizontal(|ui| {
                                 ui.spacing_mut().item_spacing.x = 8.0;
@@ -1096,7 +1304,7 @@ impl eframe::App for AppState {
                             .size(24.0)
                             .color(egui::Color32::from_rgb(248, 250, 252)),
                     );
-                    if !self.display_offers.is_empty() {
+                    if !self.raw_verified_offers.is_empty() {
                         ui.add_space(8.0);
                         let badge_txt = if self.result_filter_mps.is_empty() {
                             format!("Найдено: {}", self.display_offers.len())
@@ -1119,7 +1327,40 @@ impl eframe::App for AppState {
                                         .color(egui::Color32::from_rgb(199, 210, 254)),
                                 );
                             });
+                        if !self.is_scanning
+                            && (!self.history.cached_searches.is_empty()
+                                || !self.history.recent_queries.is_empty())
+                        {
+                            let hist_btn = egui::Button::new(
+                                egui::RichText::new("История")
+                                    .size(12.0)
+                                    .color(egui::Color32::from_rgb(203, 213, 225)),
+                            )
+                            .fill(egui::Color32::from_rgb(18, 22, 34))
+                            .stroke(egui::Stroke::new(
+                                1.0_f32,
+                                egui::Color32::from_rgb(35, 43, 66),
+                            ))
+                            .rounding(7.0)
+                            .min_size(egui::vec2(76.0, 26.0));
+                            if ui.add(hist_btn).clicked() {
+                                self.close_results_to_history();
+                            }
+                        }
                     }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 4.0;
+                        for (mode, tooltip) in [
+                            (ViewMode::Compact, "Таблица (компактный список)"),
+                            (ViewMode::Grid, "Сетка"),
+                            (ViewMode::List, "Список карточек"),
+                        ] {
+                            let active = self.view_mode == mode;
+                            if view_mode_icon_button(ui, mode, active, tooltip).clicked() {
+                                self.view_mode = mode;
+                            }
+                        }
+                    });
                 });
                 ui.add_space(12.0);
 
@@ -1193,6 +1434,54 @@ impl eframe::App for AppState {
                             .small()
                             .color(egui::Color32::from_rgb(148, 163, 184)),
                     );
+                }
+
+                if let Some(ts) = self.viewing_cache_ts {
+                    if !self.is_scanning && !self.raw_verified_offers.is_empty() {
+                        ui.add_space(6.0);
+                        egui::Frame::none()
+                            .fill(egui::Color32::from_rgb(24, 28, 46))
+                            .stroke(egui::Stroke::new(
+                                1.0_f32,
+                                egui::Color32::from_rgb(67, 56, 202),
+                            ))
+                            .rounding(8.0)
+                            .inner_margin(egui::Margin::symmetric(12.0, 6.0))
+                            .show(ui, |ui| {
+                                ui.set_width((ui.available_width() - 2.0).max(200.0));
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        egui::RichText::new(format!(
+                                            "Сохранённые результаты ({})",
+                                            history::format_relative_time(ts)
+                                        ))
+                                        .size(12.0)
+                                        .color(egui::Color32::from_rgb(199, 210, 254)),
+                                    );
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            let refresh_btn = egui::Button::new(
+                                                egui::RichText::new("Обновить цены")
+                                                    .size(11.5)
+                                                    .strong()
+                                                    .color(egui::Color32::WHITE),
+                                            )
+                                            .fill(egui::Color32::from_rgb(79, 70, 229))
+                                            .stroke(egui::Stroke::NONE)
+                                            .rounding(6.0)
+                                            .min_size(egui::vec2(106.0, 24.0));
+                                            if ui.add(refresh_btn).clicked() {
+                                                if !self.last_query.is_empty() {
+                                                    self.device_query = self.last_query.clone();
+                                                }
+                                                self.search_device(ctx.clone());
+                                            }
+                                        },
+                                    );
+                                });
+                            });
+                    }
                 }
 
                 if !self.warnings.is_empty() {
@@ -1325,54 +1614,327 @@ impl eframe::App for AppState {
                 egui::ScrollArea::vertical()
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
-                        if self.display_offers.is_empty() {
-                            ui.add_space(48.0);
-                            ui.vertical_centered(|ui| {
-                                ui.label(
-                                    egui::RichText::new("Введите название устройства сверху и нажмите «Найти»")
-                                        .size(14.5)
-                                        .color(egui::Color32::from_rgb(148, 163, 184)),
-                                );
-                                ui.add_space(6.0);
-                                ui.label(
-                                    egui::RichText::new("Сравним цены, доставку и рейтинги сразу по выбранным маркетплейсам")
-                                        .size(12.0)
-                                        .color(egui::Color32::from_rgb(100, 116, 139)),
-                                );
-                            });
+                        if self.raw_verified_offers.is_empty() {
+                            let has_history = !self.history.cached_searches.is_empty()
+                                || !self.history.recent_queries.is_empty();
+                            if !has_history || self.is_scanning {
+                                ui.add_space(48.0);
+                                ui.vertical_centered(|ui| {
+                                    ui.label(
+                                        egui::RichText::new("Введите название устройства сверху и нажмите «Найти»")
+                                            .size(14.5)
+                                            .color(egui::Color32::from_rgb(148, 163, 184)),
+                                    );
+                                    ui.add_space(6.0);
+                                    ui.label(
+                                        egui::RichText::new("Сравним цены, доставку и рейтинги сразу по выбранным маркетплейсам")
+                                            .size(12.0)
+                                            .color(egui::Color32::from_rgb(100, 116, 139)),
+                                    );
+                                });
+                            } else {
+                                let list_w = (ui.available_width() - 12.0).max(320.0);
+                                let mut open_cache_idx: Option<usize> = None;
+                                let mut refresh_query: Option<String> = None;
+                                let mut delete_cache_idx: Option<usize> = None;
+                                let mut delete_query: Option<String> = None;
+                                let mut clear_queries = false;
+                                let mut clear_cached = false;
+
+                                if !self.history.cached_searches.is_empty() {
+                                    ui.horizontal(|ui| {
+                                        ui.set_width(list_w);
+                                        ui.label(
+                                            egui::RichText::new("Последние поиски (сохранённые результаты)")
+                                                .strong()
+                                                .size(14.0)
+                                                .color(egui::Color32::from_rgb(241, 245, 249)),
+                                        );
+                                        ui.with_layout(
+                                            egui::Layout::right_to_left(egui::Align::Center),
+                                            |ui| {
+                                                let clr = egui::Button::new(
+                                                    egui::RichText::new("Очистить")
+                                                        .size(11.0)
+                                                        .color(egui::Color32::from_rgb(148, 163, 184)),
+                                                )
+                                                .fill(egui::Color32::from_rgb(18, 22, 34))
+                                                .stroke(egui::Stroke::new(
+                                                    1.0_f32,
+                                                    egui::Color32::from_rgb(35, 43, 66),
+                                                ))
+                                                .rounding(6.0)
+                                                .min_size(egui::vec2(64.0, 22.0));
+                                                if ui.add(clr).clicked() {
+                                                    clear_cached = true;
+                                                }
+                                            },
+                                        );
+                                    });
+                                    ui.add_space(6.0);
+
+                                    for (idx, entry) in self.history.cached_searches.iter().enumerate() {
+                                        let inner_w = (list_w - 28.0).max(240.0);
+                                        egui::Frame::none()
+                                            .fill(egui::Color32::from_rgb(16, 20, 32))
+                                            .stroke(egui::Stroke::new(
+                                                1.0_f32,
+                                                egui::Color32::from_rgb(33, 41, 62),
+                                            ))
+                                            .rounding(10.0)
+                                            .inner_margin(egui::Margin::symmetric(14.0, 10.0))
+                                            .show(ui, |ui| {
+                                                ui.set_min_width(inner_w);
+                                                ui.set_max_width(inner_w);
+                                                ui.horizontal(|ui| {
+                                                    ui.with_layout(
+                                                        egui::Layout::right_to_left(egui::Align::Center),
+                                                        |ui| {
+                                                            ui.spacing_mut().item_spacing.x = 6.0;
+                                                            let del_btn = egui::Button::new(
+                                                                egui::RichText::new("×")
+                                                                    .size(14.0)
+                                                                    .color(egui::Color32::from_rgb(148, 163, 184)),
+                                                            )
+                                                            .fill(egui::Color32::from_rgb(22, 27, 42))
+                                                            .stroke(egui::Stroke::new(
+                                                                1.0_f32,
+                                                                egui::Color32::from_rgb(44, 53, 78),
+                                                            ))
+                                                            .rounding(7.0)
+                                                            .min_size(egui::vec2(28.0, 28.0));
+                                                            if ui.add(del_btn).clicked() {
+                                                                delete_cache_idx = Some(idx);
+                                                            }
+
+                                                            let ref_btn = egui::Button::new(
+                                                                egui::RichText::new("Обновить")
+                                                                    .size(12.0)
+                                                                    .color(egui::Color32::from_rgb(203, 213, 225)),
+                                                            )
+                                                            .fill(egui::Color32::from_rgb(22, 27, 42))
+                                                            .stroke(egui::Stroke::new(
+                                                                1.0_f32,
+                                                                egui::Color32::from_rgb(44, 53, 78),
+                                                            ))
+                                                            .rounding(7.0)
+                                                            .min_size(egui::vec2(78.0, 28.0));
+                                                            if ui.add(ref_btn).clicked() {
+                                                                refresh_query = Some(entry.query.clone());
+                                                            }
+
+                                                            let open_btn = egui::Button::new(
+                                                                egui::RichText::new("Открыть")
+                                                                    .strong()
+                                                                    .size(12.0)
+                                                                    .color(egui::Color32::WHITE),
+                                                            )
+                                                            .fill(egui::Color32::from_rgb(79, 70, 229))
+                                                            .stroke(egui::Stroke::NONE)
+                                                            .rounding(7.0)
+                                                            .min_size(egui::vec2(78.0, 28.0));
+                                                            if ui.add(open_btn).clicked() {
+                                                                open_cache_idx = Some(idx);
+                                                            }
+
+                                                            ui.with_layout(
+                                                                egui::Layout::top_down(egui::Align::LEFT),
+                                                                |ui| {
+                                                                    ui.spacing_mut().item_spacing.y = 4.0;
+                                                                    ui.horizontal(|ui| {
+                                                                        ui.spacing_mut().item_spacing.x = 8.0;
+                                                                        ui.add(
+                                                                            egui::Label::new(
+                                                                                egui::RichText::new(&entry.query)
+                                                                                    .strong()
+                                                                                    .size(14.5)
+                                                                                    .color(egui::Color32::from_rgb(248, 250, 252)),
+                                                                            )
+                                                                            .truncate(),
+                                                                        );
+                                                                        if let Some(min_p) = entry.min_price_rub {
+                                                                            ui.label(
+                                                                                egui::RichText::new(format!("от {min_p} ₽"))
+                                                                                    .strong()
+                                                                                    .size(13.0)
+                                                                                    .color(egui::Color32::from_rgb(110, 231, 183)),
+                                                                            );
+                                                                        }
+                                                                        ui.label(
+                                                                            egui::RichText::new(format!(
+                                                                                "· {} предл.",
+                                                                                entry.visible_count
+                                                                            ))
+                                                                            .size(12.0)
+                                                                            .color(egui::Color32::from_rgb(148, 163, 184)),
+                                                                        );
+                                                                    });
+                                                                    ui.horizontal(|ui| {
+                                                                        ui.spacing_mut().item_spacing.x = 6.0;
+                                                                        for &mp in &entry.marketplaces {
+                                                                            if let Some(icon) = self.mp_icons.get(&mp) {
+                                                                                ui.add(
+                                                                                    egui::Image::new(icon)
+                                                                                        .fit_to_exact_size(egui::vec2(15.0, 15.0))
+                                                                                        .rounding(3.0),
+                                                                                );
+                                                                            }
+                                                                        }
+                                                                        let short_city = entry
+                                                                            .city_name
+                                                                            .split(',')
+                                                                            .next()
+                                                                            .map(str::trim)
+                                                                            .filter(|s| !s.is_empty())
+                                                                            .unwrap_or(&entry.city_name);
+                                                                        let city_resp = ui.add(
+                                                                            egui::Label::new(
+                                                                                egui::RichText::new(format!(
+                                                                                    "📍 {} · {}",
+                                                                                    short_city,
+                                                                                    history::format_relative_time(entry.timestamp_unix)
+                                                                                ))
+                                                                                .size(11.5)
+                                                                                .color(egui::Color32::from_rgb(148, 163, 184)),
+                                                                            )
+                                                                            .truncate(),
+                                                                        );
+                                                                        if short_city != entry.city_name {
+                                                                            city_resp.on_hover_text(&entry.city_name);
+                                                                        }
+                                                                    });
+                                                                },
+                                                            );
+                                                        },
+                                                    );
+                                                });
+                                            });
+                                        ui.add_space(7.0);
+                                    }
+                                    ui.add_space(10.0);
+                                }
+
+                                if !self.history.recent_queries.is_empty() {
+                                    ui.horizontal(|ui| {
+                                        ui.set_width(list_w);
+                                        ui.label(
+                                            egui::RichText::new("История запросов")
+                                                .strong()
+                                                .size(14.0)
+                                                .color(egui::Color32::from_rgb(241, 245, 249)),
+                                        );
+                                        ui.with_layout(
+                                            egui::Layout::right_to_left(egui::Align::Center),
+                                            |ui| {
+                                                let clr = egui::Button::new(
+                                                    egui::RichText::new("Очистить")
+                                                        .size(11.0)
+                                                        .color(egui::Color32::from_rgb(148, 163, 184)),
+                                                )
+                                                .fill(egui::Color32::from_rgb(18, 22, 34))
+                                                .stroke(egui::Stroke::new(
+                                                    1.0_f32,
+                                                    egui::Color32::from_rgb(35, 43, 66),
+                                                ))
+                                                .rounding(6.0)
+                                                .min_size(egui::vec2(64.0, 22.0));
+                                                if ui.add(clr).clicked() {
+                                                    clear_queries = true;
+                                                }
+                                            },
+                                        );
+                                    });
+                                    ui.add_space(6.0);
+
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
+                                        for q in &self.history.recent_queries {
+                                            egui::Frame::none()
+                                                .fill(egui::Color32::from_rgb(22, 27, 42))
+                                                .stroke(egui::Stroke::new(
+                                                    1.0_f32,
+                                                    egui::Color32::from_rgb(44, 53, 78),
+                                                ))
+                                                .rounding(999.0)
+                                                .inner_margin(egui::Margin::symmetric(10.0, 4.0))
+                                                .show(ui, |ui| {
+                                                    ui.horizontal(|ui| {
+                                                        ui.spacing_mut().item_spacing.x = 6.0;
+                                                        let lbl = ui.add(
+                                                            egui::Label::new(
+                                                                egui::RichText::new(q)
+                                                                    .size(12.0)
+                                                                    .color(egui::Color32::from_rgb(226, 232, 240)),
+                                                            )
+                                                            .sense(egui::Sense::click()),
+                                                        );
+                                                        if lbl.clicked() {
+                                                            refresh_query = Some(q.clone());
+                                                        }
+                                                        let x = ui.add(
+                                                            egui::Label::new(
+                                                                egui::RichText::new("×")
+                                                                    .size(12.0)
+                                                                    .color(egui::Color32::from_rgb(148, 163, 184)),
+                                                            )
+                                                            .sense(egui::Sense::click()),
+                                                        );
+                                                        if x.clicked() {
+                                                            delete_query = Some(q.clone());
+                                                        }
+                                                    });
+                                                });
+                                        }
+                                    });
+                                }
+
+                                if let Some(idx) = open_cache_idx {
+                                    self.open_cached_search(idx);
+                                } else if let Some(q) = refresh_query {
+                                    self.device_query = q;
+                                    self.search_device(ctx.clone());
+                                }
+                                if let Some(idx) = delete_cache_idx {
+                                    self.history.remove_cached(idx);
+                                    history::save(&self.history);
+                                }
+                                if let Some(q) = delete_query {
+                                    self.history.remove_query(&q);
+                                    history::save(&self.history);
+                                }
+                                if clear_cached {
+                                    self.history.cached_searches.clear();
+                                    history::save(&self.history);
+                                }
+                                if clear_queries {
+                                    self.history.recent_queries.clear();
+                                    history::save(&self.history);
+                                }
+                            }
                         } else {
                             let list_w = (ui.available_width() - 12.0).max(320.0);
-                            let min_visible_price = self
+                            let visible_indices: Vec<usize> = self
                                 .display_offers
                                 .iter()
-                                .filter(|d| {
+                                .enumerate()
+                                .filter(|(_, d)| {
                                     self.result_filter_mps.is_empty()
                                         || self.result_filter_mps.contains(&d.offer.marketplace)
                                 })
-                                .map(|d| d.total_price_rub)
+                                .map(|(i, _)| i)
+                                .collect();
+                            let min_visible_price = visible_indices
+                                .iter()
+                                .map(|&i| self.display_offers[i].total_price_rub)
                                 .min();
+                            let best_idx = min_visible_price.and_then(|min_p| {
+                                visible_indices
+                                    .iter()
+                                    .copied()
+                                    .find(|&i| self.display_offers[i].total_price_rub == min_p)
+                            });
 
-                            let mut shown = 0usize;
-                            let mut best_marked = false;
-                            for d in &self.display_offers {
-                                if !self.result_filter_mps.is_empty()
-                                    && !self.result_filter_mps.contains(&d.offer.marketplace)
-                                {
-                                    continue;
-                                }
-                                shown += 1;
-                                let is_best_price = !best_marked
-                                    && min_visible_price == Some(d.total_price_rub);
-                                if is_best_price {
-                                    best_marked = true;
-                                }
-                                let tex = self.ensure_image(ctx, &d.offer.image_url);
-                                let mp_icon = self.mp_icons.get(&d.offer.marketplace);
-                                render_offer_card(ui, d, tex.as_ref(), mp_icon, is_best_price, list_w);
-                                ui.add_space(9.0);
-                            }
-
-                            if shown == 0 {
+                            if visible_indices.is_empty() {
                                 ui.add_space(28.0);
                                 ui.vertical_centered(|ui| {
                                     ui.label(
@@ -1381,10 +1943,74 @@ impl eframe::App for AppState {
                                             .color(egui::Color32::from_rgb(148, 163, 184)),
                                     );
                                 });
+                            } else {
+                                match self.view_mode {
+                                    ViewMode::List => {
+                                        for &idx in &visible_indices {
+                                            let is_best_price = best_idx == Some(idx);
+                                            let img_url = self.display_offers[idx].offer.image_url.clone();
+                                            let mp = self.display_offers[idx].offer.marketplace;
+                                            let tex = self.ensure_image(ctx, &img_url);
+                                            let mp_icon = self.mp_icons.get(&mp);
+                                            render_offer_card(
+                                                ui,
+                                                &self.display_offers[idx],
+                                                tex.as_ref(),
+                                                mp_icon,
+                                                is_best_price,
+                                                list_w,
+                                            );
+                                            ui.add_space(9.0);
+                                        }
+                                    }
+                                    ViewMode::Grid => {
+                                        let gap = 10.0_f32;
+                                        let cols = ((list_w + gap) / 260.0).floor().clamp(2.0, 4.0) as usize;
+                                        let col_w = ((list_w - gap * (cols as f32 - 1.0)) / cols as f32).max(200.0);
+                                        for row in visible_indices.chunks(cols) {
+                                            ui.horizontal_top(|ui| {
+                                                ui.spacing_mut().item_spacing.x = gap;
+                                                for &idx in row {
+                                                    let is_best_price = best_idx == Some(idx);
+                                                    let img_url = self.display_offers[idx].offer.image_url.clone();
+                                                    let mp = self.display_offers[idx].offer.marketplace;
+                                                    let tex = self.ensure_image(ctx, &img_url);
+                                                    let mp_icon = self.mp_icons.get(&mp);
+                                                    render_offer_grid_card(
+                                                        ui,
+                                                        &self.display_offers[idx],
+                                                        tex.as_ref(),
+                                                        mp_icon,
+                                                        is_best_price,
+                                                        col_w,
+                                                    );
+                                                }
+                                            });
+                                            ui.add_space(gap);
+                                        }
+                                    }
+                                    ViewMode::Compact => {
+                                        for &idx in &visible_indices {
+                                            let is_best_price = best_idx == Some(idx);
+                                            let mp = self.display_offers[idx].offer.marketplace;
+                                            let mp_icon = self.mp_icons.get(&mp);
+                                            render_offer_compact_row(
+                                                ui,
+                                                &self.display_offers[idx],
+                                                mp_icon,
+                                                is_best_price,
+                                                list_w,
+                                            );
+                                            ui.add_space(4.0);
+                                        }
+                                    }
+                                }
                             }
                         }
                     });
             });
+
+        self.maybe_persist_settings(Some(ctx), false);
     }
 }
 
@@ -1434,6 +2060,98 @@ fn marketplace_style(mp: Marketplace) -> MarketplaceStyle {
             soft_bg: egui::Color32::from_rgba_unmultiplied(0, 196, 120, 28),
         },
     }
+}
+
+fn view_mode_icon_button(
+    ui: &mut egui::Ui,
+    mode: ViewMode,
+    active: bool,
+    tooltip: &str,
+) -> egui::Response {
+    let size = egui::vec2(32.0, 28.0);
+    let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::click());
+    let hovered = resp.hovered();
+
+    let bg = if active {
+        egui::Color32::from_rgb(79, 70, 229)
+    } else if hovered {
+        egui::Color32::from_rgb(30, 38, 60)
+    } else {
+        egui::Color32::from_rgb(18, 22, 34)
+    };
+    let border = if active {
+        egui::Color32::from_rgb(129, 140, 248)
+    } else if hovered {
+        egui::Color32::from_rgb(99, 102, 241)
+    } else {
+        egui::Color32::from_rgb(35, 43, 66)
+    };
+    let fg = if active || hovered {
+        egui::Color32::WHITE
+    } else {
+        egui::Color32::from_rgb(148, 163, 184)
+    };
+
+    let p = ui.painter();
+    p.rect_filled(rect, 7.0, bg);
+    p.rect_stroke(rect, 7.0, egui::Stroke::new(1.0_f32, border));
+
+    let c = rect.center();
+    let x0 = (c.x - 7.0).round();
+    let y0 = (c.y - 6.0).round();
+
+    match mode {
+        ViewMode::List => {
+            for row in 0..2 {
+                let ry = y0 + (row as f32) * 7.0;
+                p.rect_filled(
+                    egui::Rect::from_min_size(egui::pos2(x0, ry), egui::vec2(4.5, 5.0)),
+                    1.2,
+                    fg,
+                );
+                p.rect_filled(
+                    egui::Rect::from_min_size(egui::pos2(x0 + 6.5, ry + 0.5), egui::vec2(7.5, 1.6)),
+                    0.8,
+                    fg,
+                );
+                p.rect_filled(
+                    egui::Rect::from_min_size(egui::pos2(x0 + 6.5, ry + 3.2), egui::vec2(5.5, 1.4)),
+                    0.7,
+                    fg.linear_multiply(0.75),
+                );
+            }
+        }
+        ViewMode::Grid => {
+            for r in 0..2 {
+                for col in 0..2 {
+                    let rx = x0 + 0.5 + (col as f32) * 7.5;
+                    let ry = y0 + (r as f32) * 7.0;
+                    p.rect_filled(
+                        egui::Rect::from_min_size(egui::pos2(rx, ry), egui::vec2(5.5, 5.0)),
+                        1.4,
+                        fg,
+                    );
+                }
+            }
+        }
+        ViewMode::Compact => {
+            for row in 0..4 {
+                let ry = y0 + (row as f32) * 3.5;
+                p.rect_filled(
+                    egui::Rect::from_min_size(egui::pos2(x0, ry), egui::vec2(2.4, 1.8)),
+                    0.8,
+                    fg,
+                );
+                p.rect_filled(
+                    egui::Rect::from_min_size(egui::pos2(x0 + 4.0, ry), egui::vec2(10.0, 1.8)),
+                    0.8,
+                    fg,
+                );
+            }
+        }
+    }
+
+    resp.on_hover_text(tooltip)
 }
 
 fn panel_card(ui: &mut egui::Ui, card_w: f32, add_contents: impl FnOnce(&mut egui::Ui, f32)) {
@@ -1538,6 +2256,39 @@ fn paint_marketplace_badge(
         });
 }
 
+fn paint_condition_badge(ui: &mut egui::Ui, cond: ItemCondition) {
+    let (bg, border, fg) = match cond {
+        ItemCondition::New => (
+            egui::Color32::from_rgb(6, 78, 59),
+            egui::Color32::from_rgb(16, 185, 129),
+            egui::Color32::from_rgb(110, 231, 183),
+        ),
+        ItemCondition::LikeNew => (
+            egui::Color32::from_rgb(12, 74, 110),
+            egui::Color32::from_rgb(14, 165, 233),
+            egui::Color32::from_rgb(125, 211, 252),
+        ),
+        ItemCondition::Used => (
+            egui::Color32::from_rgb(113, 63, 18),
+            egui::Color32::from_rgb(245, 158, 11),
+            egui::Color32::from_rgb(253, 224, 71),
+        ),
+        ItemCondition::NeedsRepair => (
+            egui::Color32::from_rgb(127, 29, 29),
+            egui::Color32::from_rgb(239, 68, 68),
+            egui::Color32::from_rgb(252, 165, 165),
+        ),
+    };
+    egui::Frame::none()
+        .fill(bg)
+        .stroke(egui::Stroke::new(1.0_f32, border))
+        .rounding(6.0)
+        .inner_margin(egui::Margin::symmetric(6.0, 2.0))
+        .show(ui, |ui| {
+            ui.label(egui::RichText::new(cond.label()).size(10.5).strong().color(fg));
+        });
+}
+
 fn render_offer_card(
     ui: &mut egui::Ui,
     d: &DisplayOffer,
@@ -1632,6 +2383,10 @@ fn render_offer_card(
                                 );
                                 paint_marketplace_badge(ui, o.marketplace, mp_icon);
 
+                                if let Some(cond) = o.condition {
+                                    paint_condition_badge(ui, cond);
+                                }
+
                                 if highlight {
                                     egui::Frame::none()
                                         .fill(egui::Color32::from_rgb(6, 78, 59))
@@ -1701,6 +2456,13 @@ fn render_offer_card(
 
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing = egui::vec2(12.0, 4.0);
+                    if !d.location_display.is_empty() {
+                        ui.label(
+                            egui::RichText::new(&d.location_display)
+                                .size(12.0)
+                                .color(egui::Color32::from_rgb(165, 180, 252)),
+                        );
+                    }
                     if !d.delivery_display.is_empty() {
                         ui.label(
                             egui::RichText::new(&d.delivery_display)
@@ -1729,6 +2491,308 @@ fn render_offer_card(
         egui::pos2(r.left() + 4.5, r.bottom() - 10.0),
     );
     ui.painter().rect_filled(strip, 2.0, mp_st.accent);
+}
+
+fn truncate_chars(s: &str, max_chars: usize) -> String {
+    let mut iter = s.chars();
+    let head: String = iter.by_ref().take(max_chars).collect();
+    if iter.next().is_some() {
+        format!("{head}…")
+    } else {
+        head
+    }
+}
+
+fn render_offer_grid_card(
+    ui: &mut egui::Ui,
+    d: &DisplayOffer,
+    tex: Option<&egui::TextureHandle>,
+    mp_icon: Option<&egui::TextureHandle>,
+    highlight: bool,
+    card_w: f32,
+) {
+    let o = &d.offer;
+    let mp_st = marketplace_style(o.marketplace);
+    let inner_w = (card_w - 24.0).max(180.0);
+    let card_h = 336.0;
+    let frame = egui::Frame::none()
+        .fill(if highlight {
+            egui::Color32::from_rgb(21, 26, 42)
+        } else {
+            egui::Color32::from_rgb(16, 20, 32)
+        })
+        .stroke(egui::Stroke::new(
+            1.0_f32,
+            if highlight {
+                egui::Color32::from_rgb(79, 70, 229)
+            } else {
+                egui::Color32::from_rgb(33, 41, 62)
+            },
+        ))
+        .rounding(12.0)
+        .inner_margin(egui::Margin::symmetric(12.0, 12.0));
+
+    let resp = frame.show(ui, |ui| {
+        ui.allocate_ui_with_layout(
+            egui::vec2(inner_w, card_h),
+            egui::Layout::top_down(egui::Align::LEFT),
+            |ui| {
+                ui.set_min_width(inner_w);
+                ui.set_max_width(inner_w);
+                ui.spacing_mut().item_spacing.y = 7.0;
+
+                let img_box_h = 156.0;
+                let (img_rect, _) = ui.allocate_exact_size(
+                    egui::vec2(inner_w, img_box_h),
+                    egui::Sense::hover(),
+                );
+                ui.painter().rect_filled(
+                    img_rect,
+                    9.0,
+                    egui::Color32::from_rgb(12, 15, 25),
+                );
+                ui.painter().rect_stroke(
+                    img_rect,
+                    9.0,
+                    egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(30, 38, 58)),
+                );
+                if let Some(t) = tex {
+                    let tex_sz = t.size_vec2();
+                    let pad = 6.0;
+                    let max_w = (img_rect.width() - pad * 2.0).max(32.0);
+                    let max_h = (img_rect.height() - pad * 2.0).max(32.0);
+                    let scale = if tex_sz.x > 0.0 && tex_sz.y > 0.0 {
+                        (max_w / tex_sz.x).min(max_h / tex_sz.y)
+                    } else {
+                        1.0
+                    };
+                    let draw_sz = egui::vec2(tex_sz.x * scale, tex_sz.y * scale);
+                    let draw_rect = egui::Rect::from_center_size(img_rect.center(), draw_sz);
+                    egui::Image::new(t).rounding(7.0).paint_at(ui, draw_rect);
+                }
+
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = egui::vec2(6.0, 4.0);
+                    ui.label(
+                        egui::RichText::new(format!("{} ₽", o.price_rub))
+                            .strong()
+                            .size(18.5)
+                            .color(egui::Color32::from_rgb(248, 250, 252)),
+                    );
+                    paint_marketplace_badge(ui, o.marketplace, mp_icon);
+                    if let Some(cond) = o.condition {
+                        paint_condition_badge(ui, cond);
+                    }
+                    if highlight {
+                        egui::Frame::none()
+                            .fill(egui::Color32::from_rgb(6, 78, 59))
+                            .stroke(egui::Stroke::new(
+                                1.0_f32,
+                                egui::Color32::from_rgb(16, 185, 129),
+                            ))
+                            .rounding(6.0)
+                            .inner_margin(egui::Margin::symmetric(6.0, 2.0))
+                            .show(ui, |ui| {
+                                ui.label(
+                                    egui::RichText::new("ЛУЧШАЯ")
+                                        .size(9.5)
+                                        .strong()
+                                        .color(egui::Color32::from_rgb(110, 231, 183)),
+                                );
+                            });
+                    }
+                    if let Some(dc) = o.delivery_cost_rub.filter(|&c| c > 0) {
+                        ui.label(
+                            egui::RichText::new(format!("+{dc} ₽ дост. = {} ₽", d.total_price_rub))
+                                .size(11.0)
+                                .strong()
+                                .color(egui::Color32::from_rgb(251, 191, 36)),
+                        );
+                    }
+                });
+
+                ui.add(
+                    egui::Label::new(
+                        egui::RichText::new(truncate_chars(&o.title, 76))
+                            .size(12.5)
+                            .color(egui::Color32::from_rgb(226, 232, 240)),
+                    )
+                    .wrap(),
+                );
+
+                if !d.location_display.is_empty() {
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(&d.location_display)
+                                .size(11.5)
+                                .color(egui::Color32::from_rgb(165, 180, 252)),
+                        )
+                        .truncate(),
+                    );
+                }
+                if !d.delivery_display.is_empty() {
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(&d.delivery_display)
+                                .size(11.5)
+                                .color(egui::Color32::from_rgb(56, 189, 248)),
+                        )
+                        .wrap(),
+                    );
+                }
+
+                ui.add(
+                    egui::Label::new(
+                        egui::RichText::new(&d.rating_display)
+                            .size(11.0)
+                            .color(egui::Color32::from_rgb(148, 163, 184)),
+                    )
+                    .wrap(),
+                );
+
+                let rem_h = (ui.available_height() - 34.0).max(4.0);
+                ui.allocate_space(egui::vec2(0.0, rem_h));
+                let open_btn = egui::Button::new(
+                    egui::RichText::new("Открыть ↗")
+                        .strong()
+                        .size(12.5)
+                        .color(mp_st.fg),
+                )
+                .fill(mp_st.accent)
+                .stroke(egui::Stroke::NONE)
+                .rounding(8.0);
+                if ui.add_sized([inner_w, 32.0], open_btn).clicked()
+                    && is_safe_http_url(&o.url)
+                {
+                    let _ = open::that_detached(&o.url);
+                }
+            },
+        );
+    });
+
+    let r = resp.response.rect;
+    let strip = egui::Rect::from_min_max(
+        egui::pos2(r.left() + 12.0, r.top() + 1.0),
+        egui::pos2(r.right() - 12.0, r.top() + 4.0),
+    );
+    ui.painter().rect_filled(strip, 2.0, mp_st.accent);
+}
+
+fn render_offer_compact_row(
+    ui: &mut egui::Ui,
+    d: &DisplayOffer,
+    mp_icon: Option<&egui::TextureHandle>,
+    highlight: bool,
+    row_w: f32,
+) {
+    let o = &d.offer;
+    let mp_st = marketplace_style(o.marketplace);
+    let inner_w = (row_w - 22.0).max(260.0);
+    let frame = egui::Frame::none()
+        .fill(if highlight {
+            egui::Color32::from_rgb(21, 26, 42)
+        } else {
+            egui::Color32::from_rgb(16, 20, 32)
+        })
+        .stroke(egui::Stroke::new(
+            1.0_f32,
+            if highlight {
+                egui::Color32::from_rgb(79, 70, 229)
+            } else {
+                egui::Color32::from_rgb(30, 37, 56)
+            },
+        ))
+        .rounding(8.0)
+        .inner_margin(egui::Margin::symmetric(11.0, 6.0));
+
+    let resp = frame.show(ui, |ui| {
+        ui.set_min_width(inner_w);
+        ui.set_max_width(inner_w);
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 8.0;
+
+            if let Some(tex) = mp_icon {
+                ui.add(
+                    egui::Image::new(tex)
+                        .fit_to_exact_size(egui::vec2(18.0, 18.0))
+                        .rounding(4.0),
+                );
+            } else {
+                ui.label(
+                    egui::RichText::new(mp_st.badge)
+                        .size(11.0)
+                        .strong()
+                        .color(mp_st.accent),
+                );
+            }
+
+            ui.add_sized(
+                [78.0, 20.0],
+                egui::Label::new(
+                    egui::RichText::new(format!("{} ₽", d.total_price_rub))
+                        .strong()
+                        .size(13.5)
+                        .color(if highlight {
+                            egui::Color32::from_rgb(110, 231, 183)
+                        } else {
+                            egui::Color32::from_rgb(248, 250, 252)
+                        }),
+                ),
+            );
+
+            if let Some(cond) = o.condition {
+                paint_condition_badge(ui, cond);
+            }
+
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                let open_btn = egui::Button::new(
+                    egui::RichText::new("↗")
+                        .strong()
+                        .size(12.5)
+                        .color(mp_st.fg),
+                )
+                .fill(mp_st.accent)
+                .stroke(egui::Stroke::NONE)
+                .rounding(6.0)
+                .min_size(egui::vec2(30.0, 24.0));
+                if ui.add(open_btn).clicked() && is_safe_http_url(&o.url) {
+                    let _ = open::that_detached(&o.url);
+                }
+
+                let meta = if !d.delivery_display.is_empty() {
+                    &d.delivery_display
+                } else if !d.location_display.is_empty() {
+                    &d.location_display
+                } else {
+                    &d.rating_display
+                };
+                ui.label(
+                    egui::RichText::new(truncate_chars(meta, 28))
+                        .size(11.5)
+                        .color(egui::Color32::from_rgb(56, 189, 248)),
+                );
+
+                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(&o.title)
+                                .size(12.5)
+                                .color(egui::Color32::from_rgb(226, 232, 240)),
+                        )
+                        .truncate(),
+                    );
+                });
+            });
+        });
+    });
+
+    let r = resp.response.rect;
+    let strip = egui::Rect::from_min_max(
+        egui::pos2(r.left() + 1.0, r.top() + 5.0),
+        egui::pos2(r.left() + 4.0, r.bottom() - 5.0),
+    );
+    ui.painter().rect_filled(strip, 1.5, mp_st.accent);
 }
 
 fn civil_from_days(z: i64) -> (i32, u32, u32) {
@@ -2048,11 +3112,12 @@ fn run_diag(query: &str, geo_q: &str) -> anyhow::Result<()> {
             ],
             location: loc,
             delivery_pref: DeliveryPreference::DoesNotMatter,
-            fast_delivery_max: FastDeliveryMaxDays::Any,
+            max_delivery_days: None,
             delivery_cost_filter: DeliveryCostFilter::Any,
             avito_scope: AvitoScope::AllRussia,
             avito_condition: AvitoCondition::Any,
             avito_category: AvitoCategory::All,
+            avito_delivery_only: false,
             only_great_deals: false,
             min_deal_discount_pct: 30,
             hide_ali_combo: false,

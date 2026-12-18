@@ -6,8 +6,12 @@ use serde_json::Value;
 
 pub async fn search(client: &Client, query: &str, _cfg: &SearchConfig) -> Result<Vec<Offer>> {
     if browser::is_browser_ready(client).await {
-        let search_url = format!(
+        let search_url_price = format!(
             "https://aliexpress.ru/wholesale?SearchText={}&SortType=price_asc",
+            urlencoding::encode(query)
+        );
+        let search_url_pop = format!(
+            "https://aliexpress.ru/wholesale?SearchText={}",
             urlencoding::encode(query)
         );
         let js_dom = r#"(async () => {
@@ -102,11 +106,35 @@ pub async fn search(client: &Client, query: &str, _cfg: &SearchConfig) -> Result
             return { items };
         })()"#;
 
-        let dom_val = browser::navigate_and_eval(client, "aliexpress.ru", &search_url, js_dom).await?;
-        if dom_val.get("captcha").and_then(|v| v.as_bool()) == Some(true) {
-            bail!("нужно пройти капчу в окне браузера на AliExpress");
+        let mut merged = Vec::new();
+        let mut seen_urls = std::collections::HashSet::new();
+        let mut last_err: Option<anyhow::Error> = None;
+        for search_url in [search_url_price, search_url_pop] {
+            let dom_val = match browser::navigate_and_eval(client, "aliexpress.ru", &search_url, js_dom).await {
+                Ok(v) => v,
+                Err(e) => {
+                    last_err = Some(e);
+                    continue;
+                }
+            };
+            if dom_val.get("captcha").and_then(|v| v.as_bool()) == Some(true) {
+                if merged.is_empty() {
+                    bail!("нужно пройти капчу в окне браузера на AliExpress");
+                }
+                break;
+            }
+            for o in parse_ali_dom(&dom_val) {
+                if seen_urls.insert(o.url.clone()) {
+                    merged.push(o);
+                }
+            }
         }
-        return Ok(parse_ali_dom(&dom_val));
+        if merged.is_empty() {
+            if let Some(e) = last_err {
+                return Err(e);
+            }
+        }
+        return Ok(merged);
     }
 
     let url = format!(
@@ -177,6 +205,7 @@ fn parse_ali_dom(val: &Value) -> Vec<Offer> {
 
         let is_ali_combo = it.get("isCombo").and_then(|v| v.as_bool()).unwrap_or(false);
 
+        let condition = crate::filter::detect_marketplace_condition(&title);
         out.push(Offer {
             marketplace: Marketplace::AliExpress,
             title,
@@ -193,6 +222,9 @@ fn parse_ali_dom(val: &Value) -> Vec<Offer> {
             ref_price_rub: None,
             discount_pct: None,
             is_ali_combo,
+            condition,
+            has_avito_delivery: None,
+            location_text: None,
             url,
         });
     }
@@ -293,6 +325,7 @@ fn parse_ali_json(json: &Value) -> Vec<Offer> {
             .and_then(|v| v.as_u64())
             .unwrap_or(0) as u32;
 
+        let condition = crate::filter::detect_marketplace_condition(&title);
         out.push(Offer {
             marketplace: Marketplace::AliExpress,
             title,
@@ -313,6 +346,9 @@ fn parse_ali_json(json: &Value) -> Vec<Offer> {
             ref_price_rub: None,
             discount_pct: None,
             is_ali_combo: false,
+            condition,
+            has_avito_delivery: None,
+            location_text: None,
             url,
         });
     }

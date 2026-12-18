@@ -13,25 +13,6 @@ pub async fn search(client: &Client, query: &str, _cfg: &SearchConfig) -> Result
     );
 
     if browser::is_browser_ready(client).await {
-        let js_fetch = format!(
-            r#"(async () => {{
-                try {{
-                    const r = await fetch({url}, {{ credentials: 'include' }});
-                    if (!r.ok) return {{ err: 'HTTP ' + r.status }};
-                    return await r.json();
-                }} catch (e) {{
-                    return {{ err: String(e) }};
-                }}
-            }})()"#,
-            url = serde_json::to_string(&api_url)?
-        );
-        if let Ok(val) = browser::eval_in_domain(client, "ozon.ru", "https://www.ozon.ru/", &js_fetch).await {
-            let parsed = parse_ozon_json(&val);
-            if !parsed.is_empty() {
-                return Ok(parsed);
-            }
-        }
-
         let search_url = format!(
             "https://www.ozon.ru/search/?text={}&sorting=price",
             urlencoding::encode(query)
@@ -263,6 +244,7 @@ pub async fn search(client: &Client, query: &str, _cfg: &SearchConfig) -> Result
                     if let Some(clean_head) = info.get("title").and_then(|v| v.as_str()) {
                         if !clean_head.is_empty() {
                             o.title = clean_head.to_string();
+                            o.condition = crate::filter::detect_marketplace_condition(&o.title);
                         }
                     }
                     if let Some(clean_desc) = info.get("desc").and_then(|v| v.as_str()) {
@@ -437,6 +419,7 @@ fn parse_ozon_json(json: &Value) -> Vec<Offer> {
             } else {
                 format!("https://www.ozon.ru{clean_link}")
             };
+            let condition = crate::filter::detect_marketplace_condition(&title);
             out.push(Offer {
                 marketplace: Marketplace::Ozon,
                 title,
@@ -453,6 +436,9 @@ fn parse_ozon_json(json: &Value) -> Vec<Offer> {
                 ref_price_rub: None,
                 discount_pct: None,
                 is_ali_combo: false,
+                condition,
+                has_avito_delivery: None,
+                location_text: None,
                 url: full_url,
             });
         }
@@ -498,6 +484,7 @@ fn parse_ozon_dom(val: &Value) -> Vec<Offer> {
         } else {
             format!("https://www.ozon.ru{clean_href}")
         };
+        let condition = crate::filter::detect_marketplace_condition(&title);
         out.push(Offer {
             marketplace: Marketplace::Ozon,
             title,
@@ -514,6 +501,9 @@ fn parse_ozon_dom(val: &Value) -> Vec<Offer> {
             ref_price_rub: None,
             discount_pct: None,
             is_ali_combo: false,
+            condition,
+            has_avito_delivery: None,
+            location_text: None,
             url: full_url,
         });
     }

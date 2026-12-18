@@ -1,4 +1,6 @@
-use crate::models::{DeliveryCostFilter, DeliveryPreference, FastDeliveryMaxDays, Offer, SearchConfig};
+use crate::models::{
+    DeliveryCostFilter, DeliveryPreference, ItemCondition, Marketplace, Offer, SearchConfig,
+};
 use std::collections::HashSet;
 
 // Слова-маркеры аксессуаров/запчастей, которые проверяются только по ЗАГОЛОВКУ
@@ -475,6 +477,21 @@ pub fn filter_and_sort(
             true
         })
         .filter(|o| !cfg.hide_ali_combo || !o.is_ali_combo)
+        .filter(|o| {
+            if cfg.avito_delivery_only && o.marketplace == Marketplace::Avito {
+                o.has_avito_delivery == Some(true)
+            } else {
+                true
+            }
+        })
+        .filter(|o| match cfg.max_delivery_days {
+            Some(max_days) if o.marketplace != Marketplace::Avito => {
+                effective_delivery_hours(o)
+                    .map(|h| h <= max_days.saturating_mul(24))
+                    .unwrap_or(false)
+            }
+            _ => true,
+        })
         .filter(|o| match cfg.delivery_cost_filter {
             DeliveryCostFilter::Any => true,
             DeliveryCostFilter::FreeOnly => o.delivery_cost_rub.map(|c| c == 0).unwrap_or(true),
@@ -513,15 +530,6 @@ pub fn filter_and_sort(
             });
         }
         DeliveryPreference::Faster => {
-            match cfg.fast_delivery_max {
-                FastDeliveryMaxDays::Any => {}
-                FastDeliveryMaxDays::UpTo3Days => {
-                    filtered.retain(|o| effective_delivery_hours(o).map(|h| h <= 72).unwrap_or(false));
-                }
-                FastDeliveryMaxDays::UpTo7Days => {
-                    filtered.retain(|o| effective_delivery_hours(o).map(|h| h <= 168).unwrap_or(false));
-                }
-            }
             filtered.sort_by_key(|o| {
                 let day_bucket = effective_delivery_hours(o).map(|h| h.div_ceil(24)).unwrap_or(999);
                 (
@@ -531,17 +539,6 @@ pub fn filter_and_sort(
             });
         }
     }
-
-    // Оставляем топ-10 самых дешёвых предложений на Ozon после полного парса
-    let mut ozon_cnt = 0usize;
-    filtered.retain(|o| {
-        if o.marketplace == crate::models::Marketplace::Ozon {
-            ozon_cnt += 1;
-            ozon_cnt <= 10
-        } else {
-            true
-        }
-    });
 
     filtered
 }
@@ -645,11 +642,158 @@ fn days_from_civil_f(y: i32, m: u32, d: u32) -> i64 {
     era * 146097 + doe as i64 - 719468
 }
 
-fn effective_delivery_hours(o: &Offer) -> Option<u32> {
-    if let Some(h) = o.delivery_hours {
+pub fn detect_marketplace_condition(title: &str) -> Option<ItemCondition> {
+    let low = title
+        .replace(['\u{00a0}', '\u{202f}', '\t', '\r', '\n'], " ")
+        .to_lowercase();
+    if low.contains("уценка")
+        || low.contains("уценён")
+        || low.contains("уценен")
+        || low.contains("витринный образец")
+        || low.contains("б/у")
+        || low.contains(" бу ")
+        || low.contains("(бу)")
+    {
+        Some(ItemCondition::Used)
+    } else {
+        None
+    }
+}
+
+fn find_ru_month_in_token(tok: &str) -> Option<u32> {
+    let clean = tok.trim_matches(|c: char| !c.is_alphabetic());
+    if clean.is_empty() {
+        return None;
+    }
+    if matches!(clean, "май" | "мая" | "мае" | "маю" | "маем") {
+        return Some(5);
+    }
+    for (prefix, m) in [
+        ("янв", 1),
+        ("фев", 2),
+        ("мар", 3),
+        ("апр", 4),
+        ("июн", 6),
+        ("июл", 7),
+        ("авг", 8),
+        ("сен", 9),
+        ("окт", 10),
+        ("ноя", 11),
+        ("дек", 12),
+    ] {
+        if clean.starts_with(prefix) && !clean.starts_with("маркет") {
+            return Some(m);
+        }
+    }
+    None
+}
+
+fn resolve_year_for_date(cur_y: i32, now_days: i64, m: u32, d: u32) -> i32 {
+    if days_from_civil_f(cur_y, m, d) < now_days - 7 {
+        cur_y + 1
+    } else {
+        cur_y
+    }
+}
+
+fn parse_do_n_days(low: &str) -> Option<u32> {
+    let tokens: Vec<&str> = low
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|s| !s.is_empty())
+        .collect();
+    for i in 0..tokens.len() {
+        if tokens[i] == "до" {
+            if let (Some(num_s), Some(unit)) = (tokens.get(i + 1), tokens.get(i + 2)) {
+                if unit.starts_with("дн") || unit.starts_with("ден") || unit.starts_with("day") {
+                    if let Ok(days) = num_s.parse::<u32>() {
+                        if days > 0 {
+                            return Some(days);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Парсит дату или диапазон дат из строки доставки.
+/// Для диапазона (например, «с 23 по 28 декабря» или «23–28 дек») возвращает середину с округлением вверх.
+fn parse_calendar_delivery_hours(low: &str, now_days: i64) -> Option<u32> {
+    let (cur_y, _, _) = civil_from_days_f(now_days);
+    let spaced = low
+        .replace('–', " - ")
+        .replace('—', " - ")
+        .replace('-', " - ")
+        .replace([',', '(', ')', '·'], " ");
+    let tokens: Vec<&str> = spaced.split_whitespace().collect();
+
+    let is_day = |s: &str| -> Option<u32> {
+        let trimmed = s.trim_end_matches('.');
+        if !trimmed.chars().all(|c| c.is_ascii_digit()) || trimmed.is_empty() {
+            return None;
+        }
+        trimmed.parse::<u32>().ok().filter(|&d| (1..=31).contains(&d))
+    };
+
+    for i in 0..tokens.len() {
+        if let Some(d1) = is_day(tokens[i]) {
+            let m1_opt = tokens.get(i + 1).and_then(|t| find_ru_month_in_token(t));
+            let sep_idx = if m1_opt.is_some() { i + 2 } else { i + 1 };
+            let is_sep = tokens
+                .get(sep_idx)
+                .map(|&t| t == "-" || t == "по")
+                .unwrap_or(false);
+            if is_sep {
+                if let Some(d2) = tokens.get(sep_idx + 1).and_then(|t| is_day(t)) {
+                    let m2_opt = tokens.get(sep_idx + 2).and_then(|t| find_ru_month_in_token(t));
+                    if m1_opt.is_some() || m2_opt.is_some() {
+                        let (m1, m2) = match (m1_opt, m2_opt) {
+                            (Some(a), Some(b)) => (a, b),
+                            (Some(a), None) => (a, a),
+                            (None, Some(b)) => {
+                                if d1 > d2 {
+                                    let prev_m = if b == 1 { 12 } else { b - 1 };
+                                    (prev_m, b)
+                                } else {
+                                    (b, b)
+                                }
+                            }
+                            (None, None) => unreachable!(),
+                        };
+                        let y1 = resolve_year_for_date(cur_y, now_days, m1, d1);
+                        let y2 = if m2 < m1 { y1 + 1 } else { y1 };
+                        let z1 = days_from_civil_f(y1, m1, d1);
+                        let z2 = days_from_civil_f(y2, m2, d2);
+                        let (lo, hi) = if z1 <= z2 { (z1, z2) } else { (z2, z1) };
+                        let mid = (lo + hi + 1) / 2;
+                        let diff = (mid - now_days).max(1) as u32;
+                        return Some(diff.saturating_mul(24));
+                    }
+                }
+            }
+        }
+    }
+
+    for i in 0..tokens.len() {
+        if let Some(d1) = is_day(tokens[i]) {
+            if let Some(m1) = tokens.get(i + 1).and_then(|t| find_ru_month_in_token(t)) {
+                let y1 = resolve_year_for_date(cur_y, now_days, m1, d1);
+                let z1 = days_from_civil_f(y1, m1, d1);
+                let diff = (z1 - now_days).max(1) as u32;
+                return Some(diff.saturating_mul(24));
+            }
+        }
+    }
+
+    None
+}
+
+fn effective_delivery_hours_at(delivery_text: &str, delivery_hours: Option<u32>, now_days: i64) -> Option<u32> {
+    let low = delivery_text.to_lowercase();
+    if let Some(h) = parse_calendar_delivery_hours(&low, now_days) {
         return Some(h);
     }
-    let low = o.delivery_text.to_lowercase();
     if low.contains("сегодня") {
         return Some(12);
     }
@@ -659,41 +803,71 @@ fn effective_delivery_hours(o: &Offer) -> Option<u32> {
     if low.contains("завтра") {
         return Some(24);
     }
+    if let Some(days) = parse_do_n_days(&low) {
+        let start_off = (days / 2).max(2).min(days);
+        let mid_days = (start_off + days + 1) / 2;
+        return Some(mid_days.saturating_mul(24));
+    }
+    delivery_hours
+}
+
+pub fn effective_delivery_hours(o: &Offer) -> Option<u32> {
     let now_days = (std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0) as i64
         + 3 * 3600)
         / 86400;
-    let (cur_y, cur_m, _) = civil_from_days_f(now_days);
-    let month = [
-        ("янв", 1),
-        ("фев", 2),
-        ("мар", 3),
-        ("апр", 4),
-        ("мая", 5),
-        ("май", 5),
-        ("июн", 6),
-        ("июл", 7),
-        ("авг", 8),
-        ("сен", 9),
-        ("окт", 10),
-        ("ноя", 11),
-        ("дек", 12),
-    ]
-    .iter()
-    .find(|(p, _)| low.contains(*p))
-    .map(|(_, m)| *m);
-    if let Some(m1) = month {
-        let day: Option<u32> = low
-            .split(|c: char| !c.is_ascii_digit())
-            .filter(|s| !s.is_empty())
-            .find_map(|s| s.parse::<u32>().ok().filter(|&d| (1..=31).contains(&d)));
-        if let Some(d1) = day {
-            let y1 = if m1 < cur_m && cur_m >= 11 { cur_y + 1 } else { cur_y };
-            let diff = (days_from_civil_f(y1, m1, d1) - now_days).max(0);
-            return Some((diff as u32).max(1) * 24);
-        }
+    effective_delivery_hours_at(&o.delivery_text, o.delivery_hours, now_days)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn midpoint_date_range_rounds_up() {
+        let now_days = days_from_civil_f(2026, 12, 18);
+        assert_eq!(
+            effective_delivery_hours_at("с 23 по 28 декабря", None, now_days),
+            Some(8 * 24)
+        );
+        assert_eq!(
+            effective_delivery_hours_at("23–28 декабря", None, now_days),
+            Some(8 * 24)
+        );
+        assert_eq!(
+            effective_delivery_hours_at("с 23 по 27 декабря", None, now_days),
+            Some(7 * 24)
+        );
+        assert_eq!(
+            effective_delivery_hours_at("с 29 декабря по 3 января", None, now_days),
+            Some(14 * 24)
+        );
+        assert_eq!(
+            effective_delivery_hours_at("29–3 января", None, now_days),
+            Some(14 * 24)
+        );
+        assert_eq!(
+            effective_delivery_hours_at("до 10 дней", Some(240), now_days),
+            Some(8 * 24)
+        );
+        assert_eq!(
+            effective_delivery_hours_at("доставка за 15 ₽, 20 декабря", None, now_days),
+            Some(2 * 24)
+        );
+        assert_eq!(
+            effective_delivery_hours_at("см. на Маркете", None, now_days),
+            None
+        );
+        let oct_days = days_from_civil_f(2026, 10, 15);
+        assert_eq!(
+            effective_delivery_hours_at("10 января", None, oct_days),
+            Some(87 * 24)
+        );
+        assert_eq!(
+            effective_delivery_hours_at("до ПВЗ", Some(72), now_days),
+            Some(72)
+        );
     }
-    None
 }

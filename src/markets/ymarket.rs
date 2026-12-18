@@ -163,6 +163,7 @@ fn parse_ym_dom(val: &Value) -> Vec<Offer> {
         } else {
             None
         };
+        let condition = crate::filter::detect_marketplace_condition(&title);
         out.push(Offer {
             marketplace: Marketplace::YandexMarket,
             title,
@@ -179,6 +180,9 @@ fn parse_ym_dom(val: &Value) -> Vec<Offer> {
             ref_price_rub: None,
             discount_pct: None,
             is_ali_combo: false,
+            condition,
+            has_avito_delivery: None,
+            location_text: None,
             url,
         });
     }

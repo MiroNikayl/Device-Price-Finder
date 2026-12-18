@@ -228,27 +228,30 @@ impl AppState {
         let client = self.client.clone();
         let inbox = self.inbox.clone();
         self.rt.spawn(async move {
+            let mut launch_warnings = Vec::new();
             webview_host::hide_window();
             let push_prog = |p: f32, msg: String| {
                 inbox.lock().unwrap().push(WorkerMsg::Progress(p, msg));
                 ctx.request_repaint();
             };
             if !browser::is_browser_ready(&client).await {
-                push_prog(0.08, "Запуск лёгкого фонового движка...".to_string());
-                webview_host::ensure_started();
-                for _ in 0..30 {
-                    tokio::time::sleep(Duration::from_millis(250)).await;
-                    if browser::is_browser_ready(&client).await {
-                        break;
-                    }
+                #[cfg(windows)]
+                push_prog(0.08, "Запуск встроенного движка / браузера...".to_string());
+                #[cfg(not(windows))]
+                push_prog(0.08, "Запуск браузера (CDP 127.0.0.1:9222)...".to_string());
+                if let Err(e) = browser::launch_verification_browser(&client, &[]).await {
+                    launch_warnings.push(format!("Браузер: {e}"));
                 }
+            } else if !webview_host::is_running() {
+                browser::minimize_browser(&client).await;
             }
-            let (raw_offers, warnings) =
+            let (raw_offers, mut warnings) =
                 markets::search_all_with_progress(&client, &query, &cfg, |idx, total, mp| {
                     let p = 0.15 + 0.55 * (idx as f32 - 0.5) / (total as f32);
                     push_prog(p, format!("Поиск на {mp} ({idx}/{total})..."));
                 })
                 .await;
+            warnings.extend(launch_warnings);
             push_prog(0.75, "Фильтрация и сортировка предложений...".to_string());
             let filtered = filter::filter_and_sort(&query, None, None, raw_offers, &cfg);
             push_prog(0.84, "Проверка цен и наличия топ-карточек...".to_string());
@@ -260,10 +263,16 @@ impl AppState {
                 lw.contains("капч") || lw.contains("проверку") || lw.contains("captcha")
             });
             if has_captcha {
-                webview_host::show_window();
-            } else {
+                if webview_host::is_running() {
+                    webview_host::show_window();
+                } else {
+                    browser::restore_browser(&client).await;
+                }
+            } else if webview_host::is_running() {
                 webview_host::hide_window();
                 webview_host::shutdown_if_hidden();
+            } else {
+                browser::close_browser_if_launched(&client).await;
             }
             inbox
                 .lock()
@@ -398,6 +407,12 @@ impl AppState {
 }
 
 impl eframe::App for AppState {
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        webview_host::hide_window();
+        webview_host::shutdown_if_hidden();
+        browser::close_browser_sync();
+    }
+
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.drain_inbox();
 
@@ -752,8 +767,10 @@ fn render_offer_card(
                 ui.set_max_width(right_w);
                 ui.horizontal(|ui| {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
-                        if ui.button("Открыть ↗").clicked() {
-                            let _ = open::that(&o.url);
+                        if ui.button("Открыть ↗").clicked()
+                            && (o.url.starts_with("https://") || o.url.starts_with("http://"))
+                        {
+                            let _ = open::that_detached(&o.url);
                         }
                         ui.with_layout(egui::Layout::left_to_right(egui::Align::Center).with_main_wrap(true), |ui| {
                             ui.label(
@@ -990,25 +1007,59 @@ fn format_delivery_with_dates(o: &Offer) -> String {
 
 fn setup_fonts(ctx: &egui::Context) {
     let mut fonts = egui::FontDefinitions::default();
+    let mut candidates: Vec<String> = Vec::new();
+
+    #[cfg(unix)]
+    {
+        if let Ok(out) = std::process::Command::new("fc-match")
+            .args(["-f", "%{file}", "sans:lang=ru"])
+            .output()
+        {
+            if out.status.success() {
+                let p = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                if !p.is_empty() {
+                    candidates.push(p);
+                }
+            }
+        }
+    }
+
     for path in [
         r"C:\Windows\Fonts\segoeui.ttf",
         r"C:\Windows\Fonts\arial.ttf",
         r"C:\Windows\Fonts\tahoma.ttf",
+        "/usr/share/fonts/TTF/DejaVuSans.ttf",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+        "/usr/share/fonts/dejavu-sans-fonts/DejaVuSans.ttf",
+        "/usr/share/fonts/dejavu/DejaVuSans.ttf",
+        "/usr/share/fonts/truetype/DejaVuSans.ttf",
+        "/usr/share/fonts/noto/NotoSans-Regular.ttf",
+        "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf",
+        "/usr/share/fonts/google-noto/NotoSans-Regular.ttf",
+        "/usr/share/fonts/liberation/LiberationSans-Regular.ttf",
+        "/usr/share/fonts/liberation-sans/LiberationSans-Regular.ttf",
+        "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
+        "/usr/share/fonts/truetype/ubuntu/Ubuntu-R.ttf",
+        "/System/Library/Fonts/Supplemental/Arial.ttf",
     ] {
-        if let Ok(bytes) = std::fs::read(path) {
+        candidates.push(path.to_string());
+    }
+
+    for path in candidates {
+        if let Ok(bytes) = std::fs::read(&path) {
             fonts
                 .font_data
-                .insert("win_font".to_owned(), egui::FontData::from_owned(bytes));
+                .insert("sys_font".to_owned(), egui::FontData::from_owned(bytes));
             fonts
                 .families
                 .entry(egui::FontFamily::Proportional)
                 .or_default()
-                .insert(0, "win_font".to_owned());
+                .insert(0, "sys_font".to_owned());
             fonts
                 .families
                 .entry(egui::FontFamily::Monospace)
                 .or_default()
-                .push("win_font".to_owned());
+                .push("sys_font".to_owned());
             break;
         }
     }
@@ -1261,6 +1312,7 @@ fn main() -> eframe::Result<()> {
     }
     let opts = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
+            .with_app_id("device-price-finder")
             .with_inner_size([1100.0, 740.0])
             .with_min_inner_size([860.0, 580.0]),
         ..Default::default()

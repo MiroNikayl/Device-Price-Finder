@@ -752,7 +752,9 @@ fn render_offer_card(
                 ui.set_max_width(right_w);
                 ui.horizontal(|ui| {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
-                        if ui.button("Открыть ↗").clicked() {
+                        if ui.button("Открыть ↗").clicked()
+                            && (o.url.starts_with("https://") || o.url.starts_with("http://"))
+                        {
                             let _ = open::that(&o.url);
                         }
                         ui.with_layout(egui::Layout::left_to_right(egui::Align::Center).with_main_wrap(true), |ui| {
